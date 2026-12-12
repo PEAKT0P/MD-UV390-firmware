@@ -25,6 +25,7 @@ El programa prepara el código de DM32-nxdn-p25 en el commit `f72c12bdd51845379d
 Las dos variantes incluyen los ajustes compartidos de [DM32-nxdn-p25 `82dc0e33`](https://github.com/donttellmeimcute/DM32-nxdn-p25/commit/82dc0e338316430a7db650a18bfd5a26917e370d), aplicados sobre el port existente:
 
 - **Settings → Talk & listen → D-STAR TX tone:** `Normal`, `Low cut` y `Bright`. `Normal` conserva el procesamiento anterior. Los otros perfiles reducen graves y dan más presencia a la voz antes de codificarla, con protección de nivel. La selección se guarda y se toma al iniciar la siguiente transmisión D-STAR. La mejora percibida en un Icom requiere comparación con radios reales.
+- **Settings → Display → Theme → Night Shift Green** (en español, **Noche (verde)**) muestra texto e indicadores verdes sobre negro. Al cambiar de tema se recuperan los colores personalizados.
 - **Settings → Display → Theme → Black/orange:** fondo negro con letras y números naranja en Home y menús. Conserva los ajustes anteriores de color para cuando selecciones otro tema.
 
 Los ajustes conservan la disposición de los datos guardados. Los parches del audio recibido, las tablas de potencia, la calibración y los pines específicos de las versiones de 5 W y 10 W siguen aplicándose. `provenance.json` identifica tanto la base del port como el commit de los ajustes compartidos.
