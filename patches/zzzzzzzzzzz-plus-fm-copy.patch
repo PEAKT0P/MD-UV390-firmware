@@ -1,0 +1,424 @@
+diff --git a/boards/uv380_family/radio_uvf.c b/boards/uv380_family/radio_uvf.c
+index 9bf664c..969e2d3 100644
+--- a/boards/uv380_family/radio_uvf.c
++++ b/boards/uv380_family/radio_uvf.c
+@@ -651,6 +651,11 @@ static const stm32_hrc_dmr_board_t dmr_board = {
+ 	// The AT1846S's DMR set-up gives the HR_C6000 the low-frequency baseband with its audio filters off
+ 	// (hardware-dm1701.md, Air interface)
+ 	.air_tap = true,
++#if defined(RFOUNDRY_POWER_10W) && RFOUNDRY_POWER_10W
++	// The MD-UV390 Plus 10 W's records with a sync detection don't hold the sync where the driver reads it, so P25
++	// lost every unit after the first two (hardware-mduv380.md 3.1): it receives through the FM copy only
++	.air_rx_copy = true,
++#endif
+ 	// P25 and NXDN checked on air both ways on a radio of the family (hardware-dm1701.md, Air interface): the same
+ 	// chips and code on every one
+ 	.air_verified = true,
+diff --git a/docs/spec/hardware-mduv380.md b/docs/spec/hardware-mduv380.md
+index 39b78fe..ff11f52 100644
+--- a/docs/spec/hardware-mduv380.md
++++ b/docs/spec/hardware-mduv380.md
+@@ -100,6 +100,33 @@ The 5 W column is reported as PC6 for the VHF/UHF PA switch and PD8 for the back
+ dimming of writes BSRR of the backlight pin's port, so on the 10 W radio the DMA target is GPIOC instead
+ of GPIOD.
+ 
++### 3.1 P25 receive on the Plus 10 W
++
++The Plus 10 W receives every air interface profile through the HR_C6000's FM copy
++([modem-hrc6000.md](modem-hrc6000.md) 10.6, `stm32_hrc_dmr_board_t.air_rx_copy`), not its correlator records (10.2).
++Through the correlator, a P25 call played its first two units and then nothing (#1001, #1384).
++
++Measured on one radio, P25 conventional from a DM-32UV at short range:
++
++| What | Correlator records | FM copy |
++|---|---|---|
++| Units decoded | 2, then none for the rest of the call | 72 |
++| Voice frames | 18, 11 bad | 639, 1 bad |
++
++What the correlator records showed (debug link view `air`, and 16 records read as the chip gave them):
++
++- The four levels are clean: peaks at about -25, -8, +9 and +27 counts, so the receiver and its filters are not the
++  cause.
++- The chip's sync detections come where the signal's syncs are, 864 symbols apart.
++- A record with a sync detection does not hold the pattern at air symbols 66-89: those places hold fixed values
++  (31, -1) and saturated runs, and no ordering of the record's places gives the pattern. Records without a detection
++  read right: the one clean sync in the stream was in one of those.
++- So each detection spoils the symbols around it, the NID and the start of the voice unit among them, and the level
++  scale taken from it (`airp.level16` about 186 against the real 416).
++
++Why this radio's chip fills those records differently from the 5 W's is not known. The 5 W radios keep the
++correlator.
++
+ Pins those notes list that the DM-1701 spec doesn't (unverified), not used by RadioFoundry today: PB1 AT1846S GPIO0, PB2
+ AT1846S GPIO6, PC3 not connected on a stock radio.
+ 
+diff --git a/docs/spec/modem-hrc6000.md b/docs/spec/modem-hrc6000.md
+index 323d4f1..a2a0814 100644
+--- a/docs/spec/modem-hrc6000.md
++++ b/docs/spec/modem-hrc6000.md
+@@ -963,6 +963,10 @@ A board with `HRC6000_AIR_C4FM_COPY_RX` also prefers these samples for C4FM when
+ The soft modem recovers timing, offset and symbol levels from the discriminator. Fit reports this
+ override as untested on air. Restart discards pending samples from the previous frequency or receive period.
+ 
++A board whose correlator records don't read right sets `stm32_hrc_dmr_board_t.air_rx_copy` as well, and receives every
++profile this way: the fit drops the correlator's receive, as for a chip without physical layer receive (10.7). Which
++boards do is on their hardware pages.
++
+ Set-up (`copy_on`): 0x41 = 0x00, 0x36 = 0x00, 0x60 = 0x00, 0x34 = 0x00 (every receive audio filter off), 0x10 = 0x80
+ (FM), 0x81 with bit 1 set (the FM receive RAM's interrupt), 0x83 = 0xFF. 0x34 and 0x81 are read first and written
+ back at close.
+diff --git a/drivers/modem/hrc_common/hrc6000_air.c b/drivers/modem/hrc_common/hrc6000_air.c
+index 2beb7c4..28ed7ac 100644
+--- a/drivers/modem/hrc_common/hrc6000_air.c
++++ b/drivers/modem/hrc_common/hrc6000_air.c
+@@ -182,30 +182,36 @@ uint32_t hrc6000_air_fit(const air_profile_t *p)
+ }
+ 
+ // Select the same receiver when advertising a profile and when opening the session.
+-static uint32_t session_fit(const air_profile_t *p, const hal_baseband_t *tap, bool *copy)
++static uint32_t session_fit(const air_profile_t *p, const hal_baseband_t *tap, bool copy_only, bool *copy)
+ {
+ 	uint32_t chip = hrc6000_air_fit(p);
+ 	*copy = false;
+-	if (chip == 0 || tap == NULL) {
++	if (chip == 0) {
+ 		return chip;
+ 	}
+-	bool prefer_copy = HRC6000_AIR_C4FM_COPY_RX && p->shape == AIR_SHAPE_C4FM;
++	// A board whose records with a sync detection don't read right receives through the copy only: the correlator's
++	// receive is dropped as for a chip without physical layer receive (modem-hrc6000.md 10.6)
++	uint32_t base = copy_only ? (chip & ~(uint32_t)(AIR_FIT_RX | AIR_FIT_SOFT | AIR_FIT_NEEDS_SYNC)) : chip;
++	if (tap == NULL) {
++		return base;
++	}
++	bool prefer_copy = copy_only || (HRC6000_AIR_C4FM_COPY_RX && p->shape == AIR_SHAPE_C4FM);
+ 	if ((chip & AIR_FIT_RX) && !prefer_copy) {
+ 		return chip;
+ 	}
+ 	uint32_t sampled = air_softmodem_rx_fit(p, tap);
+ 	if (!(sampled & AIR_FIT_RX)) {
+-		return chip;
++		return base;
+ 	}
+ 	*copy = true;
+ 	// The sampled receiver finds sync in software. The board-specific C4FM route still needs an on-air check.
+-	return (chip & ~AIR_FIT_NEEDS_SYNC) | sampled | ((chip & AIR_FIT_RX) ? AIR_FIT_UNTESTED : 0);
++	return (base & ~AIR_FIT_NEEDS_SYNC) | sampled | ((chip & AIR_FIT_RX) ? AIR_FIT_UNTESTED : 0);
+ }
+ 
+-uint32_t hrc6000_air_fit_tap(const air_profile_t *p, const hal_baseband_t *tap)
++uint32_t hrc6000_air_fit_tap(const air_profile_t *p, const hal_baseband_t *tap, bool copy_only)
+ {
+ 	bool copy;
+-	return session_fit(p, tap, &copy);
++	return session_fit(p, tap, copy_only, &copy);
+ }
+ 
+ static uint8_t scale_mod(uint8_t cal, uint32_t target)
+@@ -845,7 +851,7 @@ void hrc6000_air_isr_rftx(hrc6000_air_t *a)
+ // --- Task side ---
+ 
+ void hrc6000_air_init(hrc6000_air_t *a, hrc_t *dev, const hrc6000_dmr_ops_t *ops, hrc6000_air_buf_t *buf,
+-		      air_softmodem_t *sm, const hal_baseband_t *tap)
++		      air_softmodem_t *sm, const hal_baseband_t *tap, bool copy_only)
+ {
+ 	memset(a, 0, sizeof(*a));
+ 	a->dev = dev;
+@@ -853,6 +859,7 @@ void hrc6000_air_init(hrc6000_air_t *a, hrc_t *dev, const hrc6000_dmr_ops_t *ops
+ 	a->buf = buf;
+ 	a->sm = sm;
+ 	a->tap_desc = sm != NULL ? tap : NULL;
++	a->copy_only = copy_only;
+ }
+ 
+ bool hrc6000_air_tap_start(hrc6000_air_t *a)
+@@ -944,7 +951,7 @@ static void rx_samples(hrc6000_air_t *a)
+ bool hrc6000_air_open(hrc6000_air_t *a, const air_profile_t *p, air_event_cb_t cb, void *ctx)
+ {
+ 	bool copy;
+-	uint32_t f = session_fit(p, a->tap_desc, &copy);
++	uint32_t f = session_fit(p, a->tap_desc, a->copy_only, &copy);
+ 
+ 	if (f == 0 || cb == NULL || a->open || a->tap) {
+ 		return false;
+diff --git a/drivers/modem/hrc_common/hrc6000_air.h b/drivers/modem/hrc_common/hrc6000_air.h
+index aaefacc..df22dd4 100644
+--- a/drivers/modem/hrc_common/hrc6000_air.h
++++ b/drivers/modem/hrc_common/hrc6000_air.h
+@@ -141,6 +141,7 @@ typedef struct hrc6000_air {
+ 	// Receive through the FM copy (a tap or a session's soft modem)
+ 	bool tap;		// the hal_baseband_t tap is open (no session)
+ 	bool rx_copy;		// the session receives through the copy
++	bool copy_only;		// the board receives through the copy only (hrc6000_air_fit_tap)
+ 	volatile bool copy;	// the chip is in the copy set-up and the system interrupt takes halves
+ 	bool copy_saved;
+ 	uint8_t saved_34, saved_81;	// FM audio filters and the interrupt mask before the copy set-up
+@@ -202,8 +203,9 @@ typedef struct hrc6000_air {
+ // Pure: what the chip can do with a profile (hal_air_t.fit, without AIR_FIT_UNTESTED: the board adds that)
+ uint32_t hrc6000_air_fit(const air_profile_t *p);
+ // Pure: the same with the FM copy's receive (the soft modem's fit on tap) where the correlator gives none; tap NULL:
+-// the board has no copy
+-uint32_t hrc6000_air_fit_tap(const air_profile_t *p, const hal_baseband_t *tap);
++// the board has no copy. copy_only: the board receives through the copy only, its correlator records don't read right
++// (modem-hrc6000.md 10.6), so its receive is dropped as for a chip without one
++uint32_t hrc6000_air_fit_tap(const air_profile_t *p, const hal_baseband_t *tap, bool copy_only);
+ // Pure: the two-point pair for a transmit deviation, from the pair calibrated for DMR (1944 Hz outer)
+ void hrc6000_air_mod_pair(const air_profile_t *p, uint8_t cal2, uint8_t cal1, uint8_t *mod2, uint8_t *mod1);
+ // Pure: one record (2 bytes per symbol, chip order) to air order without its first skip symbols, soft scaled to
+@@ -214,9 +216,10 @@ int16_t hrc6000_air_unpack(const uint8_t *raw, bool synced, uint8_t skip, int16_
+ // pattern's +3 and -3 symbols (syms: the correlator's pattern, outer symbols only). 0 when the pattern has one sign
+ int16_t hrc6000_air_sync_outer16(const uint8_t *raw, const uint8_t *syms);
+ 
+-// sm and tap: the soft modem's memory and the FM copy's band, both NULL on a board without the copy
++// sm and tap: the soft modem's memory and the FM copy's band, both NULL on a board without the copy. copy_only: every
++// receive goes through the copy (hrc6000_air_fit_tap)
+ void hrc6000_air_init(hrc6000_air_t *a, hrc_t *dev, const hrc6000_dmr_ops_t *ops, hrc6000_air_buf_t *buf,
+-		      air_softmodem_t *sm, const hal_baseband_t *tap);
++		      air_softmodem_t *sm, const hal_baseband_t *tap, bool copy_only);
+ // The chip in DMR and the slot engine halted (task level). Receiving when the profile fits for it
+ bool hrc6000_air_open(hrc6000_air_t *a, const air_profile_t *p, air_event_cb_t cb, void *ctx);
+ // PA off, the deviation pair back, the chip back in the DMR receive set-up (when chip, else left as it is: the board
+diff --git a/platform/stm32f4/hrc/dmr_glue.c b/platform/stm32f4/hrc/dmr_glue.c
+index aad2b4e..b1597fe 100644
+--- a/platform/stm32f4/hrc/dmr_glue.c
++++ b/platform/stm32f4/hrc/dmr_glue.c
+@@ -913,9 +913,15 @@ static const hal_baseband_t *air_tap(void)
+ 	return hooks != NULL && hooks->air_tap ? &stm32_hrc_baseband : NULL;
+ }
+ 
++// A board whose records with a sync detection don't read right receives through the copy only (modem-hrc6000.md 10.6)
++static bool air_copy_only(void)
++{
++	return air_tap() != NULL && hooks->air_rx_copy;
++}
++
+ static uint32_t air_fit(const air_profile_t *p)
+ {
+-	uint32_t f = hrc6000_air_fit_tap(p, air_tap());
++	uint32_t f = hrc6000_air_fit_tap(p, air_tap(), air_copy_only());
+ 	if (f != 0 && (hooks == NULL || !hooks->air_verified)) {
+ 		f |= AIR_FIT_UNTESTED;
+ 	}
+@@ -930,7 +936,7 @@ static void air_take(void)
+ 	eng.evq_tail = eng.evq_head;	// what the engine left is dropped: its queue is the session's memory now
+ 	eng.txq_tail = eng.txq_head;
+ 	hrc6000_air_init(AIR, eng.dev, &ops, &((air_mem_t *)(void *)eng.evq)->b, AIR_SM,
+-			 air_tap());
++			 air_tap(), air_copy_only());
+ #if HRC6000_AIR_PROMPT_PCM
+ 	AIR->prompt = &air_prompt;
+ 	air_prompt.writes = air_prompt.drops = air_prompt.gaps = 0;
+@@ -1004,7 +1010,7 @@ static void prompt_task(void *arg)
+ static bool air_open(const air_profile_t *p, air_event_cb_t cb, void *ctx)
+ {
+ 	if (hooks == NULL || !active || air_on || hrc6000_dmr_is_transmitting(&eng)
+-	    || hrc6000_air_fit_tap(p, air_tap()) == 0) {
++	    || hrc6000_air_fit_tap(p, air_tap(), air_copy_only()) == 0) {
+ 		return false;
+ 	}
+ 	air_cb = cb;
+diff --git a/platform/stm32f4/hrc/dmr_glue.h b/platform/stm32f4/hrc/dmr_glue.h
+index 833023d..005bff9 100644
+--- a/platform/stm32f4/hrc/dmr_glue.h
++++ b/platform/stm32f4/hrc/dmr_glue.h
+@@ -53,6 +53,9 @@ typedef struct {
+ 	// (modem-hrc6000.md 10.6): the provider receives the profiles the correlator can't through the soft modem, and
+ 	// stm32_hrc_baseband is the board's receive tap
+ 	bool air_tap;
++	// With air_tap: every profile received through the FM copy, none through the correlator: on this board the chip's
++	// records with a sync detection don't hold the sync where the driver reads it (hardware-mduv380.md 3.1)
++	bool air_rx_copy;
+ #if HRC6000_AIR_PROMPT_PCM
+ 	// Reapply the board's speaker routing after the last PCM has left the prompt FIFO.
+ 	void (*air_prompt_drained)(void);
+diff --git a/tests/host/hrc6000AirTest.c b/tests/host/hrc6000AirTest.c
+index dd2ca53..69deb21 100644
+--- a/tests/host/hrc6000AirTest.c
++++ b/tests/host/hrc6000AirTest.c
+@@ -475,7 +475,7 @@ static void test_receive(void)
+ {
+ 	fresh();
+ 	air_profile_t p = p25();
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL, false);
+ 	nx = 0;
+ 	CHECK(hrc6000_air_open(AIR, &p, on_event, NULL));
+ 	CHECK(lock_depth == 0);
+@@ -570,7 +570,7 @@ static void test_reassembly(void)
+ 	fresh();
+ 	hrc6000_dmr_halt(&eng);
+ 	air_profile_t p = p25();
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL, false);
+ 	CHECK(hrc6000_air_open(AIR, &p, on_event, NULL));
+ 	rand_stream(11);
+ 	// A new signal: the record after the first sync's comes 128 symbols later and repeats 16
+@@ -619,7 +619,7 @@ static void test_reassembly(void)
+ 	// Levels: a receiver with 1.4 times the counts. The first sync's record is scaled by its own sync
+ 	fresh();
+ 	hrc6000_dmr_halt(&eng);
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL, false);
+ 	CHECK(hrc6000_air_open(AIR, &p, on_event, NULL));
+ 	CHECK(AIR->outer16 == 316);	// 1800 Hz at 11 counts per kHz
+ 	rand_stream(12);
+@@ -687,7 +687,7 @@ static void open_p25(air_profile_t *p)
+ {
+ 	fresh();
+ 	*p = p25();
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL, false);
+ 	CHECK(hrc6000_air_open(AIR, p, on_event, NULL));
+ 	nx = 0;
+ }
+@@ -941,7 +941,7 @@ static void test_open_close(void)
+ 	// And a session again on top of it
+ 	hrc6000_dmr_halt(&eng);
+ 	eng.evq_tail = eng.evq_head;
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL, false);
+ 	memset(&got, 0, sizeof(got));
+ 	CHECK(hrc6000_air_open(AIR, &p, on_event, NULL));
+ 	rand_stream(3);
+@@ -973,7 +973,7 @@ static void test_chip_description(void)
+ 	hrc_attach(&dev, &bus, &chip_c5);
+ 	hrc6000_dmr_init(&eng, &dev, &ops);
+ 	air_profile_t p = p25();
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL, false);
+ 	nx = 0;
+ 	CHECK(hrc6000_air_open(AIR, &p, on_event, NULL));
+ 	CHECK(last_write(4, 0x10) == 0x02 && last_write(4, 0x40) == 0x40 && last_write(4, 0x41) == 0x40);
+@@ -1027,35 +1027,35 @@ static void test_copy(void)
+ 	q.sync[1].flags = AIR_SYNC_START_ONLY;	// a sync the correlator can't hold: transmit only by the chip alone
+ 
+ 	// Compare both receive routes on the same chip and with the same P25 sync.
+-	CHECK(hrc6000_air_fit_tap(&q, NULL) == hrc6000_air_fit(&q));
+-	CHECK(hrc6000_air_fit_tap(&q, &tap) == (hrc6000_air_fit(&q) | AIR_FIT_RX | AIR_FIT_SOFT));
++	CHECK(hrc6000_air_fit_tap(&q, NULL, false) == hrc6000_air_fit(&q));
++	CHECK(hrc6000_air_fit_tap(&q, &tap, false) == (hrc6000_air_fit(&q) | AIR_FIT_RX | AIR_FIT_SOFT));
+ 	air_profile_t rrc = p;
+ 	rrc.shape = AIR_SHAPE_RRC;
+-	CHECK(hrc6000_air_fit_tap(&rrc, &tap) == hrc6000_air_fit(&rrc));
+-	CHECK(hrc6000_air_fit_tap(&p, NULL) == hrc6000_air_fit(&p));
++	CHECK(hrc6000_air_fit_tap(&rrc, &tap, false) == hrc6000_air_fit(&rrc));
++	CHECK(hrc6000_air_fit_tap(&p, NULL, false) == hrc6000_air_fit(&p));
+ 	hal_baseband_t slow = tap;
+ 	slow.rx_rate_hz = 4000;
+-	CHECK(hrc6000_air_fit_tap(&p, &slow) == hrc6000_air_fit(&p));
++	CHECK(hrc6000_air_fit_tap(&p, &slow, false) == hrc6000_air_fit(&p));
+ 	const air_profile_t *sampled = &q;
+ #if HRC6000_AIR_C4FM_COPY_RX
+-	CHECK(hrc6000_air_fit_tap(&p, &tap) == ((hrc6000_air_fit(&p) & ~AIR_FIT_NEEDS_SYNC) | AIR_FIT_UNTESTED));
++	CHECK(hrc6000_air_fit_tap(&p, &tap, false) == ((hrc6000_air_fit(&p) & ~AIR_FIT_NEEDS_SYNC) | AIR_FIT_UNTESTED));
+ 	sampled = &p;    // exercise the normal P25 sync through receive, retune, speaker and TX turnaround
+ #else
+-	CHECK(hrc6000_air_fit_tap(&p, &tap) == hrc6000_air_fit(&p));
++	CHECK(hrc6000_air_fit_tap(&p, &tap, false) == hrc6000_air_fit(&p));
+ #endif
+ 	fresh();
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap, false);
+ 	CHECK(hrc6000_air_open(AIR, &p, on_event, NULL));
+ 	CHECK(AIR->copy == (sampled == &p));
+ 	hrc6000_air_close(AIR, true);
+ 	air_profile_t z = q;
+ 	z.sym_rate = 1200;
+-	CHECK(hrc6000_air_fit_tap(&z, &tap) == 0);	// nothing to send it with: no session
++	CHECK(hrc6000_air_fit_tap(&z, &tap, false) == 0);	// nothing to send it with: no session
+ 
+ 	// A board without the copy: the profile opens for transmit only, the chip in the physical layer
+ 	fresh();
+ 	memset(&smg, 0, sizeof(smg));
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL, false);
+ 	CHECK(hrc6000_air_open(AIR, &q, on_event, NULL));
+ 	CHECK(smg.opens == 0 && !AIR->rx_copy && last_write(4, 0x10) != 0x80);
+ 	hrc6000_air_close(AIR, true);
+@@ -1066,7 +1066,7 @@ static void test_copy(void)
+ 	copy_next = 0;
+ 	regs[4][0x34] = 0xE4;
+ 	regs[4][0x81] = 0x19;
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap, false);
+ 	CHECK(hrc6000_air_open(AIR, sampled, on_event, NULL));
+ 	CHECK(smg.opens == 1 && AIR->rx_copy && AIR->copy);
+ 	CHECK(last_write(4, 0x10) == 0x80 && last_write(4, 0x34) == 0x00 && last_write(4, 0x36) == 0x00);
+@@ -1213,7 +1213,7 @@ static void test_copy(void)
+ 	copy_next = 0;
+ 	regs[4][0x34] = 0xE4;
+ 	regs[4][0x81] = 0x19;
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap, false);
+ 	int16_t rd[300];
+ 	CHECK(hrc6000_air_tap_read(AIR, rd, 300) == 0);
+ 	CHECK(hrc6000_air_tap_start(AIR));
+@@ -1233,18 +1233,58 @@ static void test_copy(void)
+ 	hrc6000_air_tap_stop(AIR, true);
+ 	CHECK(nx == 0);
+ 	// No tap on a board without the copy
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, NULL, NULL, false);
+ 	CHECK(!hrc6000_air_tap_start(AIR));
+ 	fm_ram = false;
+ }
+ 
++// A board that receives through the copy only: a profile the correlator would take still opens on the copy, the chip in
++// FM and the soft modem receiving. Without the option the board keeps the correlator's receive (or, with the C4FM
++// preference, the copy alone for that shape), and without a copy it receives nothing at all
++static void test_copy_only(void)
++{
++	static const hal_baseband_t tap = { .rx_rate_hz = HRC6000_AIR_COPY_HZ, .rx_hi_hz = HRC6000_AIR_COPY_HI_HZ };
++	air_profile_t p = p25();
++
++	// Fit: the correlator's receive is dropped as for a chip without one, and the copy's takes its place
++	CHECK((hrc6000_air_fit(&p) & AIR_FIT_RX) != 0);
++	CHECK((hrc6000_air_fit_tap(&p, NULL, true) & AIR_FIT_RX) == 0);
++	CHECK(hrc6000_air_fit_tap(&p, &tap, true) ==
++	      ((hrc6000_air_fit(&p) & ~(uint32_t)(AIR_FIT_RX | AIR_FIT_SOFT | AIR_FIT_NEEDS_SYNC)) |
++	       air_softmodem_rx_fit(&p, &tap) | AIR_FIT_UNTESTED));
++
++	fresh();
++	memset(&smg, 0, sizeof(smg));
++	fm_ram = true;
++	copy_next = 0;
++	regs[4][0x34] = 0xE4;
++	regs[4][0x81] = 0x19;
++	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap, true);
++	CHECK(hrc6000_air_open(AIR, &p, on_event, NULL));
++	CHECK(smg.opens == 1 && AIR->rx_copy && AIR->copy && last_write(4, 0x10) == 0x80);
++	hrc6000_air_close(AIR, true);
++
++	// The same board without the option: the correlator, or the copy alone where the C4FM preference already sends it
++	fresh();
++	memset(&smg, 0, sizeof(smg));
++	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap, false);
++	CHECK(hrc6000_air_open(AIR, &p, on_event, NULL));
++#if HRC6000_AIR_C4FM_COPY_RX
++	CHECK(smg.opens == 1 && AIR->rx_copy);
++#else
++	CHECK(smg.opens == 0 && !AIR->rx_copy && last_write(4, 0x10) != 0x80);
++#endif
++	hrc6000_air_close(AIR, true);
++	fm_ram = false;
++}
++
+ static void test_prompt_stream(void)
+ {
+ 	static const hal_baseband_t tap = { .rx_rate_hz = HRC6000_AIR_COPY_HZ, .rx_hi_hz = HRC6000_AIR_COPY_HI_HZ };
+ 	air_profile_t p = p25();
+ 	p.sync[1].flags = AIR_SYNC_START_ONLY;
+ 	fresh();
+-	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap);
++	hrc6000_air_init(AIR, &dev, &ops, BUF, &sm_mem, &tap, false);
+ 	hrc6000_air_prompt_t prompt = { .head = UINT16_MAX - 31u, .tail = UINT16_MAX - 31u };
+ 	AIR->prompt = &prompt;
+ 	CHECK(hrc6000_air_open(AIR, &p, on_event, NULL));
+@@ -1362,6 +1402,7 @@ int main(void)
+ 	test_abort_stall_suspend();
+ 	test_open_close();
+ 	test_copy();
++	test_copy_only();
+ 	test_prompt_stream();
+ 	test_chip_description();
+ 	test_fuzz();

@@ -11,6 +11,14 @@ La compensación experimental de ecos viene activada en el receptor P25 Fase 1, 
 
 Se probó con audio de discriminador a 8 kHz y ecos simulados. La entrada del módem carece de muestras I/Q, así que esta mejora tiene límites frente a distorsión LSM intensa. Falta validarla en redes reales. La transmisión no cambia.
 
+## Recepción y potencia
+
+En el Plus de 10 W, los perfiles de módem por software como P25 y NXDN usan la copia FM del HR_C6000. El modelo de 5 W conserva la ruta anterior. Falta confirmar la recepción en equipos físicos.
+
+En ambos modelos, **Settings → Talk & listen → Master power** define la potencia de los canales en **Default**. Los canales con una potencia explícita la conservan. En **Quick (∗) → 1** cada pulsación avanza un nivel. Las tablas de fábrica incluyen nueve niveles y el último vuelve al primero.
+
+Gracias a [PEAKT0P](https://github.com/donttellmeimcute/MD-UV390-firmware/issues/8) por los tres parches y a RadioFoundry por el cambio de recepción [#1747](https://github.com/RadioFoundry/RadioFoundry/pull/1747).
+
 ## Imágenes
 
 | Modelo | Opción | Nombre de imagen |
