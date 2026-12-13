@@ -1,0 +1,82 @@
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 812d285..576005b 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1859,12 +1859,13 @@ static void quick_activate(int tile)
+ #endif
+ 		break;
+ 	case QT_POWER: {
+-		// A cycle tile over three steps, low / the board's default / high, each press the next one up, wrapping
+-		// (information-architecture.md 5). Other levels come from the channel
+-		uint8_t hi = board.power_count ? (uint8_t)(board.power_count - 1u) : 0;
+-		uint8_t next = view->power < board.power_default ? board.power_default : view->power < hi ? hi : 0;
+-		for (int n = next - view->power; n != 0; n += n > 0 ? -1 : 1)
+-			radio_req_power(n > 0 ? 1 : -1);
++		// Every level in turn, wrapping: one press is one step, so each of the board's levels is reachable and none
++		// is skipped (information-architecture.md 5)
++		uint8_t n = board.power_count;
++		if (n == 0)
++			break;
++		radio_req_power(1);	// RREQ_POWER steps one level and wraps
++		uint8_t next = (uint8_t)((view->power + 1u) % n);
+ 		static char msg[16];
+ 		sbuf_t b;
+ 		sb_init(&b, msg, sizeof msg);
+diff --git a/docs/user/08-fm.md b/docs/user/08-fm.md
+index 469ec93..15a2272 100644
+--- a/docs/user/08-fm.md
++++ b/docs/user/08-fm.md
+@@ -12,7 +12,7 @@ Press **\*** on Home. The tiles are laid out like the keypad. A number key acts
+ 
+ | Key | Tile | What it does |
+ |---|---|---|
+-| **1** | Power | Steps through the radio's lowest level, its default and its highest ([power levels](16-battery-and-power.md#transmit-power)) |
++| **1** | Power | Cycles through every available level ([power levels](16-battery-and-power.md#transmit-power)) |
+ | **2** | Squelch | Opens the squelch editor |
+ | **3** | Tone | Opens the tone editor |
+ | **4** | Mode | Shows FM. Press it to listen and talk in DMR on the same frequencies, for now |
+diff --git a/docs/user/09-dmr.md b/docs/user/09-dmr.md
+index 462d5d3..69af584 100644
+--- a/docs/user/09-dmr.md
++++ b/docs/user/09-dmr.md
+@@ -227,7 +227,7 @@ direct mode on the receive frequency. Turn it off to restore the repeater split.
+ 
+ | Key | Tile | What it does |
+ |---|---|---|
+-| **1** | Power | Steps through the radio's lowest level, its default and its highest ([power levels](16-battery-and-power.md#transmit-power)) |
++| **1** | Power | Cycles through every available level ([power levels](16-battery-and-power.md#transmit-power)) |
+ | **2** | Slot | Switches between timeslot 1 and 2, for now |
+ | **3** | Color | Opens the color code editor |
+ | **4** | Mode | Shows DMR. Press it to listen and talk in FM on the same frequencies, for now |
+diff --git a/docs/user/16-battery-and-power.md b/docs/user/16-battery-and-power.md
+index f4110f3..c65b556 100644
+--- a/docs/user/16-battery-and-power.md
++++ b/docs/user/16-battery-and-power.md
+@@ -40,11 +40,11 @@ the threshold. A radio without voltage thresholds has the percentage warning onl
+ ## Transmit power
+ 
+ Each radio has its own set of power levels. Each channel's power comes from the codeplug. A channel without one uses
+-the radio's default level.
++**Settings > Talk & listen > Master power**. Select **Default** there to use the radio's default level.
+ 
+ | Way to change it | Levels |
+ |---|---|
+-| **\***, **1** | Three steps: the radio's lowest level, its default, its highest |
++| **\***, **1** | One step per press, wrapping from the highest level to the lowest |
+ | **Power level** key on Home | All of the radio's levels, one per press (radios with that key only) |
+ 
+ Both changes are temporary. Hold **OK** to save the level to the channel.
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index d5b79ae..e6c631b 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -321,7 +321,8 @@ static const flow_t flows[] = {
+ #endif
+ 	{ "8 radio check last caller", CALLER, "ctx 4", "checks=1", 2, false },
+ 	{ "8 radio check by name", "", "5 6 3 ctx 4", "checks=1", 5, false },
+-	{ "9 power one step", "", "quick 1 back", "power=8 screen=home", 3, false },
++	{ "9 power wraps at last level", "quick 1 1 1 1", "1 back", "power=0 screen=home", 2, false },
++	{ "9 power one step", "", "quick 1 back", "power=5 screen=home", 3, false },
+ 	{ "9 squelch 2 steps (FM)", "down", "quick 2 up up back", "sq=7 screen=home", 5, false },
+ 	{ "10 privacy", "", "quick 6 back", "privacy=1 screen=home", 3, false },
+ 	{ "Clear DMR voice is marked on Home", "", "", "markafter=DMR", 0, false },

@@ -1,0 +1,170 @@
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 69d948d..fdfbf2a 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4767,6 +4767,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "Retardo VOX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_MASTER_POWER"
++msgid "Master power"
++msgstr "Potencia general"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_DSTAR_TX_TONE"
+ msgid "D-STAR TX tone"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 2528721..717cbfe 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4767,6 +4767,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "Délai VOX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_MASTER_POWER"
++msgid "Master power"
++msgstr "Puissance générale"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_DSTAR_TX_TONE"
+ msgid "D-STAR TX tone"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 10a20ac..e4fc8ce 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4767,6 +4767,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "Ritardo VOX"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_MASTER_POWER"
++msgid "Master power"
++msgstr "Potenza generale"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_DSTAR_TX_TONE"
+ msgid "D-STAR TX tone"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index d36796e..90a1dc8 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4769,6 +4769,11 @@ msgctxt "SET_LABEL_VOX_TAIL"
+ msgid "VOX delay"
+ msgstr "VOX 延时"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_MASTER_POWER"
++msgid "Master power"
++msgstr "默认功率"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_DSTAR_TX_TONE"
+ msgid "D-STAR TX tone"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 2ecb3c6..39c564c 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8576,7 +8576,7 @@ static const ui_scr_def_t tone_scan_screen = {
+ // CONFIG_UI_SETTINGS=n leaves the whole menu out (the settings keep their stored values; qdmr sets them)
+ #if CONFIG_UI_SETTINGS
+ 
+-typedef enum { ST_TOGGLE, ST_LIST, ST_NUMBER, ST_ACTION } set_type_t;
++typedef enum { ST_TOGGLE, ST_LIST, ST_NUMBER, ST_ACTION, ST_POWER } set_type_t;
+ enum { SA_DIAG, SA_FIRMWARE, SA_CODEPLUG, SA_RESET, SA_MY_RADIO, SA_CRASH, SA_LANGUAGE, SA_HARDWARE, SA_FIXED_POS, SA_DATA_SERVICES,
+        SA_BL_TEST, SA_PIN_CHANGE, SA_PIN_REMOVE, SA_PIN_CPS_SETUP, SA_PIN_CPS_ACCESS, SA_READ_PIN_SET, SA_READ_PIN_REMOVE, SA_SAVE_GPS_POS, SA_DSTAR_MESSAGE };
+ 
+@@ -8840,6 +8840,8 @@ static const tr_id_t n_ptype[] = { TRN(VALUE_OFF, "Off"), TRX(VALUE_MOTOROLA, "M
+ #define TOGGLE(nm, syn_, sid) { nm, syn_, ST_TOGGLE, sid, 0, { { 0, 1, 1, NULL } } }
+ #define NUMBER(nm, syn_, sid, lo, hi, st, u) { nm, syn_, ST_NUMBER, sid, 0, { { lo, hi, st, u } } }
+ #define LIST(nm, syn_, sid, v, nms) { nm, syn_, ST_LIST, sid, sizeof v / sizeof v[0], { .values = v, .names = nms } }
++// A board power level for a preference (master power): 0..power_count-1, then "Default" (power_count) for the board's
++#define POWER(nm, syn_, sid) { nm, syn_, ST_POWER, sid, 0, { { 0, 0, 0, NULL } } }
+ #define ACTION(nm, syn_, a) { nm, syn_, ST_ACTION, a, 0, { { 0, 0, 0, NULL } } }
+ 
+ static const int16_t v_zone_scan_dwell[] = { 25, 50, 75, 100, 150, 250, 500 };
+@@ -9000,6 +9002,7 @@ static const set_item_t s_talk[] = {
+ 	NUMBER(TRN(SET_LABEL_VOX_LEVEL, "VOX sensitivity"), "voice activation", UI_SET_VOX_LEVEL, 1, 10, 1, NULL),
+ 	NUMBER(TRN(SET_LABEL_VOX_TAIL, "VOX delay"), "voice hang time", UI_SET_VOX_TAIL_MS, 0, 5000, 100, " ms"),
+ #endif
++	POWER(TRN(SET_LABEL_MASTER_POWER, "Master power"), "default channel transmit power", UI_SET_MASTER_POWER),
+ #if CONFIG_DSTAR_TX_EQ
+ 	LIST(TRN(SET_LABEL_DSTAR_TX_TONE, "D-STAR TX tone"), "microphone bass treble equalizer",
+ 		UI_SET_DSTAR_TX_EQ, v_dstar_tx_eq, n_dstar_tx_eq),
+@@ -9246,6 +9249,8 @@ static bool set_hidden(const set_item_t *s)
+ 		return !(feats() & UI_FEAT_VOLUME);	// a knob sets the volume on the other radios
+ 	if (s->type != ST_ACTION && s->id == UI_SET_KNOB_WHEN_LOCKED)
+ 		return !(feats() & UI_FEAT_VOLUME_KNOB);	// only where the MCU reads the knob
++	if (s->type == ST_POWER && board.power_count == 0)
++		return true;	// a board with no power table has nothing to choose
+ 	if (s->type != ST_ACTION && s->id == UI_SET_BCAST_STEP)
+ 		return !(feats() & UI_FEAT_BCAST);
+ #if CONFIG_RX_EXT
+@@ -9405,6 +9410,12 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
+ 		if (s->unit != NULL)
+ 			sb_str(&b, s->unit);
+ 		break;
++	case ST_POWER:
++		if (v < 0 || v >= board.power_count)
++			sb_str(&b, TR(VALUE_DEFAULT, "Default"));	// the board's own default power
++		else
++			sb_str(&b, ui_power_name((uint8_t)v, ui_view()->ch.tx_hz));
++		break;
+ 	default:
+ 		break;
+ 	}
+@@ -9616,6 +9627,14 @@ static void group_select(uint16_t i, bool hold)
+ 			set_value = v;
+ 		}
+ 		break;
++	case ST_POWER: {
++		uint8_t n = board.power_count;
++		// The board's levels in order, then "Default" (the board's), wrapping: every level is reachable
++		uint8_t cur = (v < 0 || v >= n) ? n : (uint8_t)v;
++		uint8_t next = (uint8_t)((cur + 1u) % (n + 1u));
++		set_store(s, next == n ? SETTINGS_UNSET8 : next);
++		break;
++	}
+ 	case ST_ACTION:
+ 		switch (s->id) {
+ #if CONFIG_DIAG
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 7638bc9..f767b8f 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -513,6 +513,7 @@ typedef enum {
+ 	UI_SET_DIGITAL_BASS, UI_SET_DIGITAL_TREBLE, // reserve the shared settings IDs; no RX EQ rows in this port
+ 	UI_SET_DSTAR_TX_EQ,
+ 	UI_SET_POS_YSF_CALLS,
++	UI_SET_MASTER_POWER,	// power for channels set to "Default" (Settings > Talk & listen); SETTINGS_UNSET8 = board's
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 46a04a9..bc6eb26 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -214,6 +214,9 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 	case UI_SET_SQUELCH:
+ 		settings_read(&st);
+ 		return st.squelch <= 9 ? st.squelch : ui_svc_ram_get(id);
++	case UI_SET_MASTER_POWER:
++		settings_read(&st);
++		return st.master_power;
+ #if CONFIG_RX_EXT
+ 	case UI_SET_RX_EXT:
+ 		settings_read(&st);
+@@ -757,6 +760,12 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 		settings_end(hal_millis());
+ 		radio_req_reload();	// the default squelch is a preference the radio core reads on reload
+ 		return true;
++	case UI_SET_MASTER_POWER:	// the power for "Default" channels: a preference apply_prefs() reads on reload
++		st = settings_begin();
++		st->master_power = value < 0 || value >= board.power_count ? SETTINGS_UNSET8 : (uint8_t)value;
++		settings_end(hal_millis());
++		radio_req_reload();
++		return true;
+ #if CONFIG_RX_EXT
+ 	case UI_SET_RX_EXT:
+ 		st = settings_begin();
