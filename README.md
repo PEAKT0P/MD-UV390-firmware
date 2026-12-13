@@ -5,6 +5,12 @@
 
 Port de DM32-nxdn-p25 para el **TYT MD-UV380 / MD-UV390 de 5 W** y el **MD-UV390 Plus de 10 W**. Parte del código de XE1POC y usa los controladores STM32F405, HR_C6000 y AT1846S de RadioFoundry. Conserva los avisos de autoría de los dos proyectos e incorpora la corrección de sintonía del AT1846S de [RadioFoundry #1166](https://github.com/RadioFoundry/RadioFoundry/pull/1166).
 
+## Recepción P25 en redes simulcast
+
+La compensación experimental de ecos viene activada en el receptor P25 Fase 1, tanto en canales convencionales como en el canal de control y la voz FDMA de sistemas troncales. No requiere editar el codeplug. El módem estima el efecto de los símbolos vecinos durante la sincronización y solo aplica la corrección si reduce el error. Al perder la sincronización o cambiar de frecuencia descarta esos coeficientes.
+
+Se probó con audio de discriminador a 8 kHz y ecos simulados. La entrada del módem carece de muestras I/Q, así que esta mejora tiene límites frente a distorsión LSM intensa. Falta validarla en redes reales. La transmisión no cambia.
+
 ## Imágenes
 
 | Modelo | Opción | Nombre de imagen |
