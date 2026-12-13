@@ -1,0 +1,113 @@
+diff --git a/site/static/js/codeplug/mode_t3.js b/site/static/js/codeplug/mode_t3.js
+--- a/site/static/js/codeplug/mode_t3.js
++++ b/site/static/js/codeplug/mode_t3.js
+@@ -17,4 +17,5 @@
+ // The options word (1): the bits the editor knows, by field. Others are kept as stored
+ export const OPTS = {
++	capPlus: 0x4000, capPlusTx: 0x0800,
+ 	allCalls: 0x0002, emergencyAny: 0x0004, followAll: 0x0008, learnSystem: 0x0010, privateCalls: 0x0020, registerTalkgroups: 0x0040, acceptAls: 0x0080,
+ 	acceptKill: 0x0100, noRoaming: 0x0200, acceptStun: 0x0400, ipGateway: 0x1000,
+@@ -82,7 +83,7 @@
+ const range = (lo, hi) => ({ type: "int", min: lo, max: hi });
+ // Each option's section in the system form, and its help (editor.t3.opt.<key>_help) where it has one
+-const OPT_SECTION = { learnSystem: "identity", allCalls: "calls", emergencyAny: "calls", followAll: "calls", privateCalls: "calls", registerTalkgroups: "radio", ipGateway: "radio",
++const OPT_SECTION = { capPlus: "radio", capPlusTx: "radio", learnSystem: "identity", allCalls: "calls", emergencyAny: "calls", followAll: "calls", privateCalls: "calls", registerTalkgroups: "radio", ipGateway: "radio",
+ 	acceptAls: "commands", acceptKill: "commands", acceptStun: "commands", noRoaming: "roaming" };
+-const OPT_HELP = new Set(["allCalls", "followAll", "learnSystem", "registerTalkgroups", "ipGateway", "acceptAls", "acceptKill", "acceptStun", "noRoaming"]);
++const OPT_HELP = new Set(["capPlus", "capPlusTx", "allCalls", "followAll", "learnSystem", "registerTalkgroups", "ipGateway", "acceptAls", "acceptKill", "acceptStun", "noRoaming"]);
+ const optionFields = (section) => Object.keys(OPTS).filter((k) => OPT_SECTION[k] === section).map((k) =>
+ 	({ key: k, label: `editor.t3.opt.${k}`, type: "bool", section, help: OPT_HELP.has(k) ? `editor.t3.opt.${k}_help` : undefined }));
+@@ -166,5 +167,17 @@
+ 		if (f.sites.some((x) => !Number.isInteger(x) || x < 0 || x > siteMax(f.model))) problem.err("sites", "range", { min: 0, max: siteMax(f.model) });
+ 		const ctrl = chans.filter((c) => c.control).length;
+-		if (ctrl > T3_CTRL) problem.warn("entries", "t3_ctrl_extra", { max: T3_CTRL });
++		if ((f.capPlusTx && (!f.capPlus || !s.tx)) || (f.capPlus && f.dialGroups))
++			problem.err("capPlusTx", "cap_access");
++		if (f.capPlus) {
++			const rows = chans.filter(c => c.cls === 0);
++			if (!rows.some(c => c.control) || new Set(rows.map(c => c.chan)).size !== rows.length ||
++			    new Set(rows.map(c => c.rxHz)).size !== rows.length ||
++			    rows.some(c => !Number.isInteger(c.chan) || c.chan < 1 || c.chan > 8 ||
++			        !(c.rxHz > 0) || (f.capPlusTx && !(c.txHz > 0))))
++				problem.err("entries", "cap_plan");
++			if (f.capPlusTx && !(Number.isInteger(s.ownId) && s.ownId > 0 && s.ownId <= 65535))
++				problem.err("ownId", "range", { min: 1, max: 65535 });
++		}
++		if (!f.capPlus && ctrl > T3_CTRL) problem.warn("entries", "t3_ctrl_extra", { max: T3_CTRL });
+ 		if (s.ownId > ID_MAX) problem.err("ownId", "range", { min: 0, max: ID_MAX });
+ 	},
+diff --git a/site/i18n/en.json b/site/i18n/en.json
+--- a/site/i18n/en.json
++++ b/site/i18n/en.json
+@@ -1620,4 +1620,10 @@
+  "editor.t3.opt.followAll": "Follow every talkgroup",
+  "editor.t3.opt.followAll_help": "Follow grants for any talkgroup the site carries.",
++ "editor.t3.opt.capPlus": "Motorola Capacity Plus (experimental)",
++ "editor.t3.opt.capPlus_help": "Single site. Enter each repeater as LCN 1–8 with its color code. Mark at least one as control. The radio tracks the rest channel.",
++ "editor.t3.opt.capPlusTx": "Allow Capacity Plus group PTT",
++ "editor.t3.opt.capPlusTx_help": "Only on your own or authorized networks. Requires system and channel TX, radio ID 1–65535, group 1–255 and explicit RX and TX frequencies.",
++ "editor.problem.cap_access": "Enable Capacity Plus and system TX before allowing group PTT. Disable ETSI group dialing.",
++ "editor.problem.cap_plan": "Use distinct LCNs 1–8 with unique receive frequencies, mark a control channel and set each uplink frequency to transmit.",
+  "editor.t3.opt.learnSystem": "Learn system code",
+  "editor.t3.opt.learnSystem_help": "Use the network model and NET heard on the control channel in receive-only mode.",
+diff --git a/site/i18n/es.json b/site/i18n/es.json
+--- a/site/i18n/es.json
++++ b/site/i18n/es.json
+@@ -1620,4 +1620,10 @@
+  "editor.t3.opt.followAll": "Seguir todos los grupos",
+  "editor.t3.opt.followAll_help": "Sigue las concesiones de cualquier grupo que transporte el sitio.",
++ "editor.t3.opt.capPlus": "Motorola Capacity Plus (experimental)",
++ "editor.t3.opt.capPlus_help": "Un solo sitio. Configura cada repetidor como LCN 1–8 con su código de color. Marca al menos uno como control. El radio seguirá el canal de reposo.",
++ "editor.t3.opt.capPlusTx": "Permitir PTT de grupo en Capacity Plus",
++ "editor.t3.opt.capPlusTx_help": "Solo en redes propias o autorizadas. Requiere TX del sistema y del canal, ID de radio 1–65535, grupo 1–255 y frecuencias RX y TX explícitas.",
++ "editor.problem.cap_access": "Activa Capacity Plus y la transmisión del sistema antes de permitir el PTT de grupo. Desactiva la marcación ETSI.",
++ "editor.problem.cap_plan": "Usa LCN únicos del 1 al 8 con frecuencias RX distintas, marca un canal de control e introduce las frecuencias TX para transmitir.",
+  "editor.t3.opt.learnSystem": "Aprender el código del sistema",
+  "editor.t3.opt.learnSystem_help": "En solo recepción, usa el modelo de red y el NET recibidos en el canal de control.",
+diff --git a/site/tests/capacity-plus.test.mjs b/site/tests/capacity-plus.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/site/tests/capacity-plus.test.mjs
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: MIT
++import test from "node:test";
++import assert from "node:assert/strict";
++import { t3System as t } from "../static/js/codeplug/mode_t3.js";
++
++test("Capacity Plus flags default off and round-trip independently of Tier III", () => {
++	const f = t.newFields();
++	assert.equal(f.capPlus, false);
++	assert.equal(f.capPlusTx, false);
++	for (const key of ["capPlus", "capPlusTx"])
++		assert.equal(t.fields().find(field => field.key === key).type, "bool");
++	const raw = t.encode(f, new Uint8Array());
++	raw[6] |= 0x80;
++	const orig = raw.slice();
++	const rx = t.encode({...f, capPlus:true}, raw);
++	assert.equal(rx[6], 0xc0);
++	assert.equal(t.decode(rx).capPlusTx, false);
++	const tx = t.encode({...f, capPlus:true, capPlusTx:true}, rx);
++	assert.equal(tx[6], 0xc8);
++	assert.equal(t.decode(tx).capPlusTx, true);
++	assert.deepEqual(t.encode(f, tx), orig);
++});
++
++test("group PTT requires system TX, a per-system ID, and explicit repeater pairs", () => {
++	const r = {cls:0, chan:1, control:true, rxHz:440000000, txHz:435000000};
++	function problems(sys={}, opts={}, entries=[r]) {
++		const errors = [];
++		t.validate({tx:true, ownId:4, ...sys}, {...t.newFields(), capPlus:true, capPlusTx:true, ...opts},
++			entries, {err:(_,code) => errors.push(code), warn:() => {}});
++		return errors;
++	}
++	assert.deepEqual(problems(), []);
++	assert.deepEqual(problems({tx:false, ownId:0}, {capPlusTx:false}, [{...r,txHz:0}]), []);
++	assert.ok(problems({tx:false}).length);
++	assert.ok(problems({}, {capPlus:false}).length);
++	assert.ok(problems({ownId:65536}).length);
++	assert.ok(problems({ownId:0}).length);
++	assert.ok(problems({}, {}, [{...r,txHz:0}]).length);
++	assert.ok(problems({}, {}, [{...r,chan:9}]).length);
++	assert.ok(problems({}, {}, [r,r]).length);
++	assert.ok(problems({}, {}, [{...r,control:false}]).length);
++});

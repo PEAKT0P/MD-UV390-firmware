@@ -93,6 +93,17 @@ El port usa el discriminador del HR_C6000 para recibir P25 Fase 1 en la Plus de 
 
 En el [reporte original](https://github.com/RadioFoundry/RadioFoundry/issues/1001) la radio de 10 W seguía detectando sincronía después de perder la voz. Las pruebas con señal simulada cubren llamadas consecutivas, seguimiento de asignaciones y retorno al control. La reproducción por el altavoz de una Plus de 10 W queda pendiente de confirmación en el equipo.
 
+### Motorola Capacity Plus · experimental
+
+El editor de código abierto incluido en el árbol de compilación reutiliza la ficha de **DMR Tier III** para guardar un sistema **Capacity Plus** de un solo sitio. Cada sistema conserva su propia configuración. Esta opción sigue llamadas de grupo y permite probar el PTT en redes propias o autorizadas. La interoperabilidad por radio sigue pendiente de una prueba con repetidor real.
+
+1. Crea un sistema nuevo y activa **Motorola Capacity Plus** en la sección de radio. No uses itinerancia ni registro de Tier III.
+2. Añade una fila por repetidor con su LCN físico (1–8), frecuencia de recepción y código de color. Marca al menos una fila como control. El radio busca el canal de reposo en las frecuencias programadas y sigue sus cambios.
+3. Asocia el canal al sistema, selecciona un contacto de grupo (1–255) y configura la lista de grupos de recepción. Prueba primero en solo recepción.
+4. Para probar transmisión, programa el ID asignado por el administrador (1–65535) y la frecuencia TX de cada repetidor. Habilita TX en el sistema y el canal, además de **Permitir PTT de grupo en Capacity Plus**. Espera un anuncio reciente del canal de reposo libre. Si ya hay una llamada, suelta el PTT y espera otro anuncio.
+
+Se han probado tramas sintéticas, audio simulado, selección del slot y bloqueo de PTT. Quedan fuera de esta versión Linked Capacity Plus, acceso restringido RAS, llamadas privadas, datos, emergencia y entrada por PTT a una llamada en curso. Conserva una copia del codeplug y usa un firmware y un editor compatibles.
+
 ### Corrección de transmisión DMR Tier III
 
 Las variantes de 5 W y 10 W incluyen la corrección compartida de acceso Tier III. Al recibir una asignación de canal, la voz y los datos esperan la sincronización de la red sin enviar una activación de repetidor Tier II. El sistema determina el timeslot y el ID de transmisión: las preferencias de slot de un contacto convencional no reemplazan la asignación, y un ID válido configurado para el sistema funciona aunque el ID general esté vacío. Un canal Tier III conserva la temporización de estación base aunque sus frecuencias RX y TX sean iguales.
