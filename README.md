@@ -79,6 +79,10 @@ Morse ofrece **práctica por el altavoz**, decodificación de **envolventes RF c
 
 Las pruebas del controlador real con registros y pines simulados verifican ambas potencias, el bloqueo RX y la manipulación de tonos sin abrir el micrófono antes de apagar el amplificador. Las pruebas del núcleo cubren decodificación, práctica y cancelación. La sensibilidad, el audio y la desviación RF siguen pendientes de medición en radios físicos. Para una compilación personalizada, `CONFIG_MONITOR_SCAN=n` y `CONFIG_CW=n` permiten retirar cada módulo por separado; `build.py` genera las imágenes estándar con ambos incluidos.
 
+### Satellite Tracking
+
+Entra a **Herramientas → Satélite** para consultar pases y compensar Doppler en FM. Está incluido tanto en la imagen 5 W (MD-UV380/390 y RT3S de la misma placa) como en la 10 W. Instala datos TLE recientes con `tools/satellite_tle.py` desde el árbol preparado en `.build/firmware`. El manual de ese árbol está en `docs/user/18-satellite.md`. En radios sin GPS, configura la fuente de posición y proporciona una hora UTC válida mediante el enlace a la computadora. Falta la prueba en radios físicos.
+
 ## Estado
 
 Incluye FM, DMR, P25, NXDN y YSF, además de M17 y D-STAR experimentales. M17 usa el decodificador de punto fijo de Codec 2 para caber en la RAM del STM32. El HR_C6000 aproxima en TX los pulsos de M17 y D-STAR con su filtro de DMR. Los tiempos de procesamiento y la interoperabilidad por RF de ambos modos quedan pendientes de comprobar en el TYT. En estas imágenes están desactivados la red USB, SFR y el repetidor de dúplex dividido para dejar memoria al firmware. Se conserva el puerto USB CDC para el CPS y hotspot.
@@ -143,3 +147,7 @@ and during a known clear call, with the same antenna, channel and receiver setti
 - For additional bench commands, `python3 build.py --power 10w --air-raw` builds a
   separate diagnostic image in `dist/air-raw/`. Normal snapshot reads do not require
   the bench build. Use only a matching power profile and manifest.
+
+### P25 ADP (ARC4-40)
+
+Las variantes de 5 W y 10 W permiten seleccionar una clave P25 ADP de diez dígitos hexadecimales en el CPS. El canal convencional transmite y recibe con esa clave y su ID. El seguidor troncalizado usa la clave para recepción.
