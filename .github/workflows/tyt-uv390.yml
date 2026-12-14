@@ -93,6 +93,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          gh release delete uv390-862db49e --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release delete uv390-b85d6974 --yes --cleanup-tag >/dev/null 2>&1 || true
           tag="uv390-${GITHUB_SHA:0:8}"
           if gh release view "$tag" >/dev/null; then
             echo "Release $tag already exists"
