@@ -1,0 +1,12 @@
+diff --git a/core/ui/ui.c b/core/ui/ui.c
+--- a/core/ui/ui.c
++++ b/core/ui/ui.c
+@@ -32,6 +32,6 @@
+ // the dual Home's layout table (dual_choose) live in frames of their own to stay below it, as a 4 bpp panel's palette
+-// lookup adds 48 bytes under every fill. 504 words leave the 208 byte port overhead, the 128 byte margin and 8 bytes.
++// lookup adds 48 bytes under every fill. 536 words leave the 208 byte port overhead and 128 byte margin with GCC 15.
+ // Every word here is RAM on all radios: raise it only by what the check shows
+ #ifndef UI_TASK_STACK_WORDS
+-#define UI_TASK_STACK_WORDS	504
++#define UI_TASK_STACK_WORDS	536
+ #endif
