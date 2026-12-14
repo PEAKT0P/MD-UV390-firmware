@@ -1,0 +1,123 @@
+diff --git a/boards/uv380_family/backlight_uvf.h b/boards/uv380_family/backlight_uvf.h
+--- a/boards/uv380_family/backlight_uvf.h
++++ b/boards/uv380_family/backlight_uvf.h
+@@ -27,4 +27,30 @@
+ 	return (uint16_t)((uint32_t)percent * UVF_BL_PERIOD / 100u);
+ }
+ 
++// The lowest duty this panel lights at, in percent of the cycle: 80 % is the lowest measured lit setting on the Plus
++// 10 W, 70 % is fully dark while PC6 still pulses (hardware-mduv380.md 3.3), so the light is lost inside the panel's
++// backlight driver. The exact knee between the two is not measured yet; lowering this needs that measurement.
++#define UVF_BL_MIN_PCT_10W	80
++
++// The board's duty for a Brightness: 0 is off, 100 the whole period. The 5 W radios (PD8) light over the whole range
++// and take the percent as it comes. The Plus 10 W's panel only lights above UVF_BL_MIN_PCT_10W, so its wheel is spread
++// over the window that works: 1 % is the lowest lit duty and every step above moves a few counts, a smooth dim instead
++// of the whole lower half sitting on one floor
++static inline uint16_t uvf_bl_compare_board(uint8_t percent)
++{
++#if defined(RFOUNDRY_POWER_10W) && RFOUNDRY_POWER_10W
++	const uint16_t floor = (uint16_t)(UVF_BL_PERIOD * UVF_BL_MIN_PCT_10W / 100u);
++
++	if (percent == 0) {
++		return 0;
++	}
++	if (percent >= 100) {
++		return (uint16_t)UVF_BL_PERIOD;
++	}
++	return (uint16_t)(floor + (uint32_t)percent * (UVF_BL_PERIOD - floor) / 100u);
++#else
++	return uvf_bl_compare(percent);
++#endif
++}
++
+ #endif
+diff --git a/boards/uv380_family/display_uvf.c b/boards/uv380_family/display_uvf.c
+--- a/boards/uv380_family/display_uvf.c
++++ b/boards/uv380_family/display_uvf.c
+@@ -206,10 +206,10 @@
+ 	TIM1->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;
+ }
+ 
+-// 0 = off, 100 or more = fully on, otherwise PWM duty in percent
++// 0 = off, 100 or more = fully on, otherwise the board's duty for that Brightness (uvf_bl_compare_board)
+ static void set_backlight(uint8_t percent)
+ {
+-	uint16_t cmp = uvf_bl_compare(percent);
++	uint16_t cmp = uvf_bl_compare_board(percent);
+ 
+ 	if (!ready || cmp == 0 || cmp >= UVF_BL_PERIOD) {
+ 		if (bl_running) {
+diff --git a/boards/uv380_family/tests/backlightTest.c b/boards/uv380_family/tests/backlightTest.c
+--- a/boards/uv380_family/tests/backlightTest.c
++++ b/boards/uv380_family/tests/backlightTest.c
+@@ -60,6 +60,30 @@
+ 			CHECK(uvf_bl_compare(a) >= uvf_bl_compare(b));
+ 	}
+ 
++	// The board's brightness: the 5 W radios drive every value as it comes, so their duty is exactly the map above; on
++	// the Plus 10 W the wheel is spread over the window the panel lights in, so 1 % is its lowest lit duty
++#if defined(RFOUNDRY_POWER_10W) && RFOUNDRY_POWER_10W
++	CHECK(uvf_bl_compare_board(0) == 0);				// off, not the floor
++	CHECK(uvf_bl_compare_board(100) == UVF_BL_PERIOD);	// a real 100 %
++	CHECK(uvf_bl_compare_board(1) == 1440 + 3);
++	CHECK(uvf_bl_compare_board(70) == 1440 + 252);
++	CHECK(uvf_bl_compare_board(80) == 1440 + 288);
++	CHECK(uvf_bl_compare_board(90) == 1440 + 324);
++	CHECK(uvf_bl_compare_board(99) == 1440 + 356);
++	CHECK(uvf_bl_compare_board(99) < UVF_BL_PERIOD);		// still PWM, not steady
++	unsigned prev10 = 0;
++	for (unsigned p = 0; p <= 255; p++) {			// monotonic, inside the lit window, never past the period
++		unsigned c = uvf_bl_compare_board((uint8_t)p);
++		CHECK(c >= prev10 && c <= UVF_BL_PERIOD);
++		if (p > 0 && p < 100)
++			CHECK(c >= 1440 && c < UVF_BL_PERIOD);
++		prev10 = c;
++	}
++#else
++	for (unsigned p = 0; p <= 255; p++)			// the 5 W radios: exactly the map above, value for value
++		CHECK(uvf_bl_compare_board((uint8_t)p) == uvf_bl_compare((uint8_t)p));
++#endif
++
+ 	printf("backlightTest: %d checks, %d failures\n", checks, failures);
+ 	return failures != 0;
+ }
+diff --git a/boards/uv380_family/tests/host.mk b/boards/uv380_family/tests/host.mk
+--- a/boards/uv380_family/tests/host.mk
++++ b/boards/uv380_family/tests/host.mk
+@@ -17,10 +17,15 @@
+ backlightTest: $(HERE)backlightTest.c $(HERE)../backlight_uvf.h $(ROOT)/tests/host/fuzz.h
+ 	$(CC) $(CFLAGS) -I$(dir $<).. -I$(ROOT)/tests/host -Wshadow -o $@ $(filter %.c,$^)
+ 
+-run-boards:: calibrationTest calibrationTestMduv380 backlightTest
++# The same steps on the Plus 10 W's brightness: the wheel is spread over the window that panel lights in
++backlightTest10w: $(HERE)backlightTest.c $(HERE)../backlight_uvf.h $(ROOT)/tests/host/fuzz.h
++	$(CC) $(CFLAGS) -DRFOUNDRY_POWER_10W=1 -I$(dir $<).. -I$(ROOT)/tests/host -Wshadow -o $@ $(filter %.c,$^)
++
++run-boards:: calibrationTest calibrationTestMduv380 backlightTest backlightTest10w
+ 	./calibrationTest
+ 	./calibrationTestMduv380
+ 	./backlightTest
++	./backlightTest10w
+ 
+ # Actual RF driver, pin map and chip register sequences behind a simulated bus and PA.
+ UVF_TOOLS_SRC := $(HERE)radioToolsTest.c $(ROOT)/drivers/rf/at1846s/at1846s.c \
+diff --git a/docs/spec/hardware-mduv380.md b/docs/spec/hardware-mduv380.md
+--- a/docs/spec/hardware-mduv380.md
++++ b/docs/spec/hardware-mduv380.md
+@@ -127,6 +127,15 @@
+ Why this radio's chip fills those records differently from the 5 W's is not known. The 5 W radios keep the
+ correlator.
+ 
++### 3.3 Brightness on the Plus 10 W
++
++Below about 75 % of the period this radio's backlight goes dark while the panel still shows the image, and PC6 keeps
++pulsing at 70 % (`board.bl.running=1`, `ccr1=1260`, the pin changes; 80 % is the lowest measured lit setting). The loss
++is inside the panel's backlight driver, not in the PWM, so the firmware spreads Brightness 1..100 over the window that
++works (`uvf_bl_compare_board`, `backlight_uvf.h`): 1 % is the lowest lit duty (`UVF_BL_MIN_PCT_10W`, 80 % of the
++period), 100 % the whole period, every step in between a few counts. 1..100 therefore never goes black, 0 stays a real
++off, 100 stays fully on, and the 5 W radios (PD8, lit over the whole range) keep the plain percent-to-duty map.
++
+ Pins those notes list that the DM-1701 spec doesn't (unverified), not used by RadioFoundry today: PB1 AT1846S GPIO0, PB2
+ AT1846S GPIO6, PC3 not connected on a stock radio.
+ 

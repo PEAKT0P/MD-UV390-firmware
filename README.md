@@ -30,7 +30,7 @@ Confirma la potencia con la etiqueta del radio o su caja. El selector de banda d
 
 ## Compilación
 
-Instala Git, Python 3, GNU Make y Arm GNU Toolchain 14.3.Rel1. Desde la raíz ejecuta `python3 build.py` para compilar las dos imágenes o `python3 build.py --power 10w` para compilar solo una. `--cross` permite indicar la ruta al prefijo `arm-none-eabi-`.
+Instala Git, Python 3, GNU Make y Arm GNU Toolchain 15.2.Rel1 (GCC 15.2.1). Desde la raíz ejecuta `python3 build.py` para compilar las dos imágenes o `python3 build.py --power 10w` para compilar solo una. `--cross` permite indicar la ruta al prefijo `arm-none-eabi-`. Las imágenes normales desactivan `CONFIG_AIR_RAW`, `CONFIG_DEBUGLINK` y `CONFIG_SATELLITE_TLE`; se excluyen la interfaz de diagnóstico y la carga de TLE/Satellite Tracking. `--air-raw` es una opción explícita para generar una imagen de diagnóstico separada.
 
 El programa prepara el código de DM32-nxdn-p25 en el commit `f72c12bdd51845379db373ddcb5a7e7f4395e67c`, conserva su revisión de RadioFoundry y aplica los cambios de este repositorio. `dist/` contiene los binarios, manifiestos, sumas SHA-256, procedencia y avisos de licencia. GitHub Actions publica las imágenes como artefactos de compilación. Ambas variantes se identifican como **Experimentales** en el flasher.
 

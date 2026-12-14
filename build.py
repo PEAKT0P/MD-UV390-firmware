@@ -24,7 +24,7 @@ STM32_SUBMODULES = ("cmsis-core", "cmsis-device-f4", "stm32f4xx-hal-driver", "ti
 BUILD_FEATURES = {
     "CONFIG_MONITOR_SCAN": "y",
     "CONFIG_CW": "y",
-    "CONFIG_SATELLITE_TLE": "y",
+    "CONFIG_SATELLITE_TLE": "n",
     "CONFIG_DSTAR": "y",
     "CONFIG_DSTAR_TX_EQ": "y",
     "CONFIG_M17": "y",
@@ -33,6 +33,8 @@ BUILD_FEATURES = {
     "CONFIG_SFR": "n",
     "CONFIG_USB_NETWORK": "n",
     "CONFIG_HOTSPOT_SPLIT": "n",
+    "CONFIG_AIR_RAW": "n",
+    "CONFIG_DEBUGLINK": "n",
 }
 
 
@@ -86,10 +88,18 @@ def package_variant(tree, out, power, commit, git_time, jobs, env):
         "--version", f"uv390-{commit[:8]}", "--git", commit,
         "--bin", f"{build}/rfoundry_{BOARD}{suffix}.bin", "--out", out, cwd=tree, env=env)
     manifest = json.loads((out / f"rfoundry-{BOARD}{suffix}-uv390-{commit[:8]}.json").read_text())
-    if env.get("CONFIG_AIR_RAW") == "y" and "AIR_RAW" not in manifest["features"].split(","):
+    features = set(manifest["features"].split(","))
+    if env.get("CONFIG_AIR_RAW") == "y" and "AIR_RAW" not in features:
         raise SystemExit("Diagnostic image missing AIR_RAW")
+    if env.get("CONFIG_DEBUGLINK") != "y" and "DEBUGLINK" in features:
+        raise SystemExit("Production image unexpectedly includes DEBUGLINK")
+    if env.get("CONFIG_SATELLITE_TLE") != "y" and "SATELLITE_TLE" in features:
+        raise SystemExit("Production image unexpectedly includes Satellite TLE")
+    required_features = {"MONITOR_SCAN", "CW", "P25_ADP"}
+    if env.get("CONFIG_SATELLITE_TLE") == "y":
+        required_features.add("SATELLITE_TLE")
     if (manifest["board"] != BOARD or manifest["build_options"]["POWER"] != power
-            or not {"MONITOR_SCAN", "CW", "SATELLITE_TLE", "P25_ADP"}.issubset(manifest["features"].split(","))):
+            or not required_features.issubset(features)):
         raise SystemExit(f"The {power} package is missing its standard signal tools or has the wrong board")
 
 
