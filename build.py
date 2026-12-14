@@ -125,6 +125,13 @@ def main():
     run("git", "fetch", "-q", "--depth=1", ROOT, commit, cwd=tree)
     env = {**os.environ, **BUILD_FEATURES, "CROSS": str(Path(compiler).absolute())[:-3]}
     out = args.out.resolve() / "air-raw" if args.air_raw else args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    for stale in out.glob("rfoundry-*"):
+        stale.unlink()
+    for stale_name in ("SHA256SUMS", "provenance.json"):
+        stale = out / stale_name
+        if stale.exists():
+            stale.unlink()
     powers = (args.power,) if args.power else POWER_OPTIONS
     for power in powers:
         package_variant(tree, out, power, commit, git_time, args.jobs, env)
