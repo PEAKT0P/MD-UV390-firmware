@@ -62,6 +62,7 @@ jobs:
           CONFIG_SFR: "n"
           CONFIG_USB_NETWORK: "n"
           CONFIG_HOTSPOT_SPLIT: "n"
+          CONFIG_DEBUGLINK: "n"
         run: >-
           make -s -j4 BOARD=mduv380 POWER=5w BUILD=build/uv390-tools-off
           CONFIG_MONITOR_SCAN=n CONFIG_CW=n all stack-check
