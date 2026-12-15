@@ -1,0 +1,125 @@
+diff --git a/boards/uv380_family/backlight_uvf.h b/boards/uv380_family/backlight_uvf.h
+index c5703f5..1c915d3 100644
+--- a/boards/uv380_family/backlight_uvf.h
++++ b/boards/uv380_family/backlight_uvf.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC
+ // UV380 family backlight PWM timing (display_uvf.c, docs/spec/hardware-dm1701.md 9.4). Pure, so the host tests check it.
+ #ifndef BACKLIGHT_UVF_H
+ #define BACKLIGHT_UVF_H
+@@ -14,7 +15,7 @@
+ #define UVF_BL_PWM_HZ		40000u
+ #define UVF_BL_PERIOD		(UVF_BL_TIMER_HZ / UVF_BL_PWM_HZ)	// timer counts per cycle (1800)
+ 
+-// CC1 value for a brightness: the count at which the pin clears, percent of the period (1 % is 18 counts).
++// CC1 value for a brightness: the count at which the pin clears, linear on the standard boards.
+ // 0 = off, UVF_BL_PERIOD = fully on (the caller drives the pin steady for both)
+ static inline uint16_t uvf_bl_compare(uint8_t percent)
+ {
+@@ -24,7 +25,14 @@ static inline uint16_t uvf_bl_compare(uint8_t percent)
+ 	if (percent >= 100) {
+ 		return (uint16_t)UVF_BL_PERIOD;
+ 	}
++#if defined(RFOUNDRY_POWER_10W) && RFOUNDRY_POWER_10W
++	// PC6 still toggles at 70% on the Plus, but the light goes dark.
++	// Map the lit steps to the tested range without rounding to whole percentages.
++	const uint32_t minimum = UVF_BL_PERIOD * 80u / 100u;
++	return (uint16_t)(minimum + ((percent - 1u) * (UVF_BL_PERIOD - minimum) + 49u) / 99u);
++#else
+ 	return (uint16_t)((uint32_t)percent * UVF_BL_PERIOD / 100u);
++#endif
+ }
+ 
+ #endif
+diff --git a/boards/uv380_family/tests/backlightTest.c b/boards/uv380_family/tests/backlightTest.c
+index fff0483..fe802ae 100644
+--- a/boards/uv380_family/tests/backlightTest.c
++++ b/boards/uv380_family/tests/backlightTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC
+ // UV380 family backlight PWM (backlight_uvf.h, #330): the pin pulses far above the FM audio band, and every brightness
+ // the core asks for (Brightness 10-100 %, the idle dim level of a fifth with a 5 % floor) maps to its duty.
+ #include <stdio.h>
+@@ -22,6 +23,12 @@ int main(void)
+ 
+ 	// Equivalence partitions: off, lit below one percent of a count, a middle level, fully on, values above 100
+ 	CHECK(uvf_bl_compare(0) == 0);
++#if defined(RFOUNDRY_POWER_10W) && RFOUNDRY_POWER_10W
++	CHECK(uvf_bl_compare(1) == 1440);
++	CHECK(uvf_bl_compare(50) == 1618);
++	CHECK(uvf_bl_compare(70) > 1440);
++	CHECK(uvf_bl_compare(99) == 1796);
++#else
+ 	CHECK(uvf_bl_compare(1) == 18);
+ 	CHECK(uvf_bl_compare(50) == 900);
+ 	CHECK(uvf_bl_compare(100) == UVF_BL_PERIOD);
+@@ -36,6 +43,8 @@ int main(void)
+ 	for (unsigned b = 5; b <= 100; b += 5)
+ 		CHECK(uvf_bl_compare((uint8_t)b) * 100u == b * UVF_BL_PERIOD);
+ 
++#endif
++
+ 	// Exhaustive over the input type: exact percent, monotonic, lit stays lit, PWM only strictly between off and on
+ 	unsigned prev = 0;
+ 	for (unsigned p = 0; p <= 255; p++) {
+@@ -44,8 +53,15 @@ int main(void)
+ 		CHECK(c <= UVF_BL_PERIOD);
+ 		CHECK((p == 0) == (c == 0));
+ 		CHECK((p >= 100) == (c == UVF_BL_PERIOD));
+-		if (p > 0 && p < 100)
++		if (p > 0 && p < 100) {
++#if defined(RFOUNDRY_POWER_10W) && RFOUNDRY_POWER_10W
++			CHECK(c >= 1440 && c > prev);
++			if (p > 1)
++				CHECK(c - prev == 3 || c - prev == 4);
++#else
+ 			CHECK(c * 100u == p * UVF_BL_PERIOD);
++#endif
++		}
+ 		prev = c;
+ 	}
+ 
+diff --git a/boards/uv380_family/tests/host.mk b/boards/uv380_family/tests/host.mk
+index 4e3c180..c10d4ee 100644
+--- a/boards/uv380_family/tests/host.mk
++++ b/boards/uv380_family/tests/host.mk
+@@ -13,14 +13,17 @@ calibrationTestMduv380: $(HERE)calibrationTest.c $(HERE)../calibration_uvf.c $(H
+ 	$(CC) $(CFLAGS) -DTEST_MDUV380=1 -I$(ROOT)/hal -I$(ROOT)/platform/stm32f4 -Wshadow -I$(dir $<).. -o $@ $(filter %.c,$^)
+ 
+ # The backlight PWM steps (#330)
+-TESTS   += backlightTest
+-backlightTest: $(HERE)backlightTest.c $(HERE)../backlight_uvf.h $(ROOT)/tests/host/fuzz.h
++TESTS   += backlightTest backlightTest10w
++backlightTest: CFLAGS += -DRFOUNDRY_POWER_10W=0
++backlightTest10w: CFLAGS += -DRFOUNDRY_POWER_10W=1
++backlightTest backlightTest10w: $(HERE)backlightTest.c $(HERE)../backlight_uvf.h $(ROOT)/tests/host/fuzz.h
+ 	$(CC) $(CFLAGS) -I$(dir $<).. -I$(ROOT)/tests/host -Wshadow -o $@ $(filter %.c,$^)
+ 
+-run-boards:: calibrationTest calibrationTestMduv380 backlightTest
++run-boards:: calibrationTest calibrationTestMduv380 backlightTest backlightTest10w
+ 	./calibrationTest
+ 	./calibrationTestMduv380
+ 	./backlightTest
++	./backlightTest10w
+ 
+ # Actual RF driver, pin map and chip register sequences behind a simulated bus and PA.
+ UVF_TOOLS_SRC := $(HERE)radioToolsTest.c $(ROOT)/drivers/rf/at1846s/at1846s.c \
+diff --git a/docs/spec/hardware-mduv380.md b/docs/spec/hardware-mduv380.md
+index ff11f52..019dbe6 100644
+--- a/docs/spec/hardware-mduv380.md
++++ b/docs/spec/hardware-mduv380.md
+@@ -169,7 +169,9 @@ Same bus, controller family, init tables and backlight as [hardware-dm1701.md](h
+   refuses to transmit when the marker is present (it would drive the PA band select through the backlight pin), and a
+   10 W image does not require it, or a Plus without the marker could never transmit. A wrong guess swaps the backlight
+   and the PA band select, so confirm on both kinds of radio before relying on it.
+-- Backlight: PD8 (5 W) or PC6 (10 W), active high.
++- Backlight: PD8 (5 W) or PC6 (10 W), active high. The 5 W image keeps linear duty. On the Plus 10 W,
++  70% duty was dark and 80% was lit. Brightness 1–100 uses 80–100% duty, including idle dimming.
++  Zero remains off. The exact turn-on threshold is unknown.
+ 
+ [radios.md](radios.md) lists HX8302A (unverified).
+ 
