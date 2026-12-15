@@ -1,3 +1,6 @@
+Original firmware by @donttellmeimcute. 
+This repository contains independent experimental builds and modifications for the TYT MD-UV390 Plus.
+
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Copyright (c) 2026 lyra XE1POC -->
 
