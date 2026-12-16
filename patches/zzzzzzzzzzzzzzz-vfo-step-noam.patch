@@ -1,0 +1,81 @@
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -11021,7 +11021,8 @@
+ #endif
+ 		break;
+ 	}
+-#if CONFIG_AM_RX
++	// The VFO's step is the VFO's, not AM's: a radio built without CONFIG_AM_RX (the AT1846S receives FM only)
++	// still has to take the setting, or Settings > Talk & Listen > VFO step never leaves Auto
+ 	case RREQ_VFO_STEP_SIZE:
+ 		if ((req->arg == 0 || (req->arg >= 1000 && req->arg <= 1000000)) && (uint32_t)req->arg != sm->vfo_step_set) {
+ 			sm->vfo_step_set = (uint32_t)req->arg;
+@@ -11031,7 +11032,6 @@
+ 			changed(sm);
+ 		}
+ 		break;
+-#endif
+ 	case RREQ_PTT:
+ 		if (sm->standby && req->arg != 0)
+ 			break;	// soft off: no transmission until the UI wakes it (a PTT release still goes through)
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -1887,6 +1887,28 @@
+ 	hw.sig[0].hz = 0;
+ }
+ 
++// The VFO's step setting belongs to the VFO, not to AM: a radio built without CONFIG_AM_RX (the AT1846S receives FM
++// only, boards/mduv380/config.mk) still takes RREQ_VFO_STEP_SIZE and saves it, else Settings > Talk & Listen > VFO
++// step stays on Auto whatever the user picks
++static void test_vfo_step_setting(void)
++{
++	start();
++	req(RREQ_VFO, 1);
++	CHECK(sm.view.vfo && sm.view.vfo_step_auto && sm.view.vfo_step_hz == 12500);
++	req(RREQ_VFO_STEP_SIZE, 2500);
++	CHECK(!sm.view.vfo_step_auto && sm.view.vfo_step_hz == 2500);
++	settings_t st;
++	settings_read(&st);
++	CHECK(st.vfo_step_hz == 2500);
++	uint32_t hz = sm.view.ch.rx_hz;
++	req(RREQ_VFO_STEP, 1);
++	CHECK(sm.view.ch.rx_hz == hz + 2500);
++	req(RREQ_VFO_STEP_SIZE, 0);
++	CHECK(sm.view.vfo_step_auto && sm.view.vfo_step_hz == 12500);
++	settings_read(&st);
++	CHECK(st.vfo_step_hz == 0);
++}
++
+ // ---- DMR on the simulated modem (as in radioCoreTest.c) ----
+ 
+ static bool lc_private;		// hear_call: a private call to dst rather than a group call
+@@ -5324,6 +5346,7 @@
+ 	test_tone_scan();
+ #endif
+ 	test_vfo_scan();
++	test_vfo_step_setting();
+ 	test_scan_boundaries_and_leds();
+ #if CONFIG_FM && CONFIG_BEEP
+ 	test_fm_permit();
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -545,6 +545,12 @@
+ 	$(CC) $(CFLAGS) $(CORE_HAL) -DCONFIG_RSSI_GRAPH=1 -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_HOTSPOT=0 -DCONFIG_APRS=0 \
+ 		-DCONFIG_NET_USRP=1 -o $@ $(RFTEST) -lm
+ 
++# The same without CONFIG_AM_RX (the AT1846S receives FM only, boards/mduv380/config.mk): the VFO's step setting is
++# the VFO's and is still taken and saved
++TESTS   += radioFeaturesTestNoAm
++radioFeaturesTestNoAm: $(RFTEST) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(wildcard $(CORE)/usbaudio/*.h)
++	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_HOTSPOT=0 -DCONFIG_APRS=0 \
++		-DCONFIG_NET_USRP=1 -DCONFIG_AM_RX=0 -o $@ $(RFTEST) -lm
++
++run: run-vfo-noam
++run-vfo-noam: radioFeaturesTestNoAm
++	./radioFeaturesTestNoAm
++.PHONY: run-vfo-noam
++
+ TESTS += radioFeaturesReplayTest

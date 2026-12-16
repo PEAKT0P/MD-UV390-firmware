@@ -1,0 +1,185 @@
+diff --git a/boards/uv380_family/backlight_uvf.h b/boards/uv380_family/backlight_uvf.h
+--- a/boards/uv380_family/backlight_uvf.h
++++ b/boards/uv380_family/backlight_uvf.h
+@@ -27,27 +27,33 @@
+ 	return (uint16_t)((uint32_t)percent * UVF_BL_PERIOD / 100u);
+ }
+ 
+-// The lowest duty this panel lights at, in percent of the cycle: 80 % is the lowest measured lit setting on the Plus
+-// 10 W, 70 % is fully dark while PC6 still pulses (hardware-mduv380.md 3.3), so the light is lost inside the panel's
+-// backlight driver. The exact knee between the two is not measured yet; lowering this needs that measurement.
+-#define UVF_BL_MIN_PCT_10W	80
++// The duty floor of the Plus 10 W, in timer counts: measured on the radio, 1260 (70.0 % of the period) is fully dark
++// while PC6 still pulses and 1271 (70.6 %, about 0.5 % of full brightness) is the lowest duty that still lights the
++// panel (hardware-mduv380.md 3.3), so the light is lost inside the panel's backlight driver. Brightness 10..100 is
++// spread over the window that lights, 1271..1800 counts: 10 % (the lowest setting the UI offers) is the floor, every
++// step above adds about 59 counts, 100 % is the whole period. The idle dim level (a fifth of the Brightness, at least
++// 5 %) lands on the floor too, so dimming never goes black
++#define UVF_BL_FLOOR_10W	1271
++#define UVF_BL_WHEEL_MIN_10W	10	// the lowest Brightness the UI offers (Settings > Display)
+ 
+ // The board's duty for a Brightness: 0 is off, 100 the whole period. The 5 W radios (PD8) light over the whole range
+-// and take the percent as it comes. The Plus 10 W's panel only lights above UVF_BL_MIN_PCT_10W, so its wheel is spread
+-// over the window that works: 1 % is the lowest lit duty and every step above moves a few counts, a smooth dim instead
+-// of the whole lower half sitting on one floor
++// and take the percent as it comes. The Plus 10 W's panel only lights above UVF_BL_FLOOR_10W, so its wheel is spread
++// over the window that works, a smooth dim instead of the whole lower half sitting on one floor
+ static inline uint16_t uvf_bl_compare_board(uint8_t percent)
+ {
+ #if defined(RFOUNDRY_POWER_10W) && RFOUNDRY_POWER_10W
+-	const uint16_t floor = (uint16_t)(UVF_BL_PERIOD * UVF_BL_MIN_PCT_10W / 100u);
+-
+ 	if (percent == 0) {
+ 		return 0;
+ 	}
+ 	if (percent >= 100) {
+ 		return (uint16_t)UVF_BL_PERIOD;
+ 	}
+-	return (uint16_t)(floor + (uint32_t)percent * (UVF_BL_PERIOD - floor) / 100u);
++	if (percent <= UVF_BL_WHEEL_MIN_10W) {
++		return (uint16_t)UVF_BL_FLOOR_10W;
++	}
++	return (uint16_t)(UVF_BL_FLOOR_10W +
++			  (uint32_t)(percent - UVF_BL_WHEEL_MIN_10W) *
++				  (UVF_BL_PERIOD - UVF_BL_FLOOR_10W) / (100u - UVF_BL_WHEEL_MIN_10W));
+ #else
+ 	return uvf_bl_compare(percent);
+ #endif
+diff --git a/boards/uv380_family/display_uvf.c b/boards/uv380_family/display_uvf.c
+--- a/boards/uv380_family/display_uvf.c
++++ b/boards/uv380_family/display_uvf.c
+@@ -151,6 +151,7 @@
+ static uint32_t bl_set = BL_MASK;			// main SRAM, reachable by DMA2
+ static uint32_t bl_clear = (uint32_t)BL_MASK << 16;
+ static bool bl_running;
++static uint16_t bl_cmp;		// the duty in force (CCR1), 0 = off, UVF_BL_PERIOD = fully on
+ 
+ static void bl_stream_stop(DMA_Stream_TypeDef *st)
+ {
+@@ -206,24 +207,41 @@
+ 	TIM1->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;
+ }
+ 
+-// 0 = off, 100 or more = fully on, otherwise the board's duty for that Brightness (uvf_bl_compare_board)
+-static void set_backlight(uint8_t percent)
++// A duty in counts: 0 = off, UVF_BL_PERIOD = fully on, else CCR1 of the 40 kHz cycle
++static void bl_duty(uint16_t cmp)
+ {
+-	uint16_t cmp = uvf_bl_compare_board(percent);
+-
+-	if (!ready || cmp == 0 || cmp >= UVF_BL_PERIOD) {
++	bl_cmp = cmp > UVF_BL_PERIOD ? (uint16_t)UVF_BL_PERIOD : cmp;
++	if (!ready || bl_cmp == 0 || bl_cmp >= UVF_BL_PERIOD) {
+ 		if (bl_running) {
+ 			bl_dma_stop();
+ 		}
+-		PIN_WRITE(PIN_LCD_BACKLIGHT, cmp > 0);
++		PIN_WRITE(PIN_LCD_BACKLIGHT, bl_cmp > 0);
+ 		return;
+ 	}
+-	TIM1->CCR1 = cmp;
++	TIM1->CCR1 = bl_cmp;
+ 	if (!bl_running) {
+ 		bl_dma_start();
+ 	}
+ }
+ 
++// 0 = off, 100 or more = fully on, otherwise the board's duty for that Brightness (uvf_bl_compare_board)
++static void set_backlight(uint8_t percent)
++{
++	bl_duty(uvf_bl_compare_board(percent));
++}
++
++// The backlight tests' raw page (CONFIG_BACKLIGHT_TEST): a duty straight in counts, for measuring where this panel
++// lights (hardware-mduv380.md 3.3). The Brightness map paints over it at the next set_backlight
++static void set_backlight_raw(uint16_t value)
++{
++	bl_duty(value);
++}
++
++static uint16_t backlight_raw(void)
++{
++	return bl_cmp;
++}
++
+ // ---- hal_display_t ----
+ 
+ static void init(void)
+@@ -266,6 +284,9 @@
+ 	.init = init,
+ 	.flush_indexed = flush,
+ 	.set_backlight = set_backlight,
++	.backlight_raw_max = UVF_BL_PERIOD,
++	.set_backlight_raw = set_backlight_raw,
++	.backlight_raw = backlight_raw,
+ };
+ 
+ uint8_t uvf_display_panel_type(void)
+diff --git a/boards/uv380_family/tests/backlightTest.c b/boards/uv380_family/tests/backlightTest.c
+--- a/boards/uv380_family/tests/backlightTest.c
++++ b/boards/uv380_family/tests/backlightTest.c
+@@ -61,22 +61,26 @@
+ 	}
+ 
+ 	// The board's brightness: the 5 W radios drive every value as it comes, so their duty is exactly the map above; on
+-	// the Plus 10 W the wheel is spread over the window the panel lights in, so 1 % is its lowest lit duty
++	// the Plus 10 W the wheel is spread over the window the panel lights in: 10 % is the floor (1271 counts) and 100 %
++	// the whole period, so every Brightness step moves about 59 counts
+ #if defined(RFOUNDRY_POWER_10W) && RFOUNDRY_POWER_10W
+-	CHECK(uvf_bl_compare_board(0) == 0);				// off, not the floor
++	CHECK(uvf_bl_compare_board(0) == 0);			// off, not the floor
+ 	CHECK(uvf_bl_compare_board(100) == UVF_BL_PERIOD);	// a real 100 %
+-	CHECK(uvf_bl_compare_board(1) == 1440 + 3);
+-	CHECK(uvf_bl_compare_board(70) == 1440 + 252);
+-	CHECK(uvf_bl_compare_board(80) == 1440 + 288);
+-	CHECK(uvf_bl_compare_board(90) == 1440 + 324);
+-	CHECK(uvf_bl_compare_board(99) == 1440 + 356);
+-	CHECK(uvf_bl_compare_board(99) < UVF_BL_PERIOD);		// still PWM, not steady
++	CHECK(uvf_bl_compare_board(1) == 1271);			// below the wheel: the floor
++	CHECK(uvf_bl_compare_board(5) == 1271);			// the idle dim level of Brightness 10..50 %
++	CHECK(uvf_bl_compare_board(10) == 1271);		// Brightness 10 %, the wheel's lowest setting
++	CHECK(uvf_bl_compare_board(20) == 1271 + 58);
++	CHECK(uvf_bl_compare_board(50) == 1271 + 235);
++	CHECK(uvf_bl_compare_board(90) == 1271 + 470);
++	CHECK(uvf_bl_compare_board(99) == 1271 + 523);
++	CHECK(uvf_bl_compare_board(99) < UVF_BL_PERIOD);	// still PWM, not steady
++	CHECK(uvf_bl_compare_board(11) > uvf_bl_compare_board(10));	// the wheel moves above its lowest
+ 	unsigned prev10 = 0;
+ 	for (unsigned p = 0; p <= 255; p++) {			// monotonic, inside the lit window, never past the period
+ 		unsigned c = uvf_bl_compare_board((uint8_t)p);
+ 		CHECK(c >= prev10 && c <= UVF_BL_PERIOD);
+ 		if (p > 0 && p < 100)
+-			CHECK(c >= 1440 && c < UVF_BL_PERIOD);
++			CHECK(c >= 1271 && c < UVF_BL_PERIOD);
+ 		prev10 = c;
+ 	}
+ #else
+diff --git a/docs/spec/hardware-mduv380.md b/docs/spec/hardware-mduv380.md
+--- a/docs/spec/hardware-mduv380.md
++++ b/docs/spec/hardware-mduv380.md
+@@ -129,12 +129,19 @@
+ 
+ ### 3.3 Brightness on the Plus 10 W
+ 
+-Below about 75 % of the period this radio's backlight goes dark while the panel still shows the image, and PC6 keeps
+-pulsing at 70 % (`board.bl.running=1`, `ccr1=1260`, the pin changes; 80 % is the lowest measured lit setting). The loss
+-is inside the panel's backlight driver, not in the PWM, so the firmware spreads Brightness 1..100 over the window that
+-works (`uvf_bl_compare_board`, `backlight_uvf.h`): 1 % is the lowest lit duty (`UVF_BL_MIN_PCT_10W`, 80 % of the
+-period), 100 % the whole period, every step in between a few counts. 1..100 therefore never goes black, 0 stays a real
+-off, 100 stays fully on, and the 5 W radios (PD8, lit over the whole range) keep the plain percent-to-duty map.
++Below about 70 % of the period this radio's backlight goes dark while the panel still shows the image, and PC6 keeps
++pulsing at 70 % (`board.bl.running=1`, `ccr1=1260`, the pin changes). Measured on the radio with the raw duty page
++below: 1260 counts (70.0 %) is fully dark and 1271 (70.6 %) is the lowest duty that still lights, about 0.5 % of full
++brightness (barely visible). The loss is inside the panel's backlight driver, not in the PWM, so the firmware spreads
++Brightness 10..100 (the settings the wheel offers, in steps of 10) over the window that works, 1271..1800 counts
++(`uvf_bl_compare_board`, `backlight_uvf.h`): 10 % is the floor (`UVF_BL_FLOOR_10W`), 100 % the whole period, every
++step above adds about 59 counts (`(1800 - 1271) / 90`). A value below 10 % - the idle dim level, a fifth of the
++Brightness at 5 % at least - sits on the floor as well, so dimming never goes black. 0 stays a real off and the 5 W
++radios (PD8, lit over the whole range) keep the plain percent-to-duty map.
++
++The floor was set from the measurement: a build with `CONFIG_BACKLIGHT_TEST=y` shows Settings > Advanced > Backlight
++tests, whose CV page takes a raw compare value 0..1800 (typed, or the knob) and shows the duty it is. Back leaves the
++page and puts the Brightness back.
+ 
+ Pins those notes list that the DM-1701 spec doesn't (unverified), not used by RadioFoundry today: PB1 AT1846S GPIO0, PB2
+ AT1846S GPIO6, PC3 not connected on a stock radio.

@@ -21,7 +21,7 @@ RFOUNDRY_COMMIT = "e89121e97a314f0ddd0475f848713ba10710d7db"
 BOARD = "mduv380"
 POWER_OPTIONS = ("5w", "10w")
 STM32_SUBMODULES = ("cmsis-core", "cmsis-device-f4", "stm32f4xx-hal-driver", "tinyusb")
-BUILD_FEATURES = {
+BASE_FEATURES = {
     "CONFIG_MONITOR_SCAN": "y",
     "CONFIG_CW": "y",
     "CONFIG_SATELLITE_TLE": "n",
@@ -34,7 +34,16 @@ BUILD_FEATURES = {
     "CONFIG_USB_NETWORK": "n",
     "CONFIG_HOTSPOT_SPLIT": "n",
     "CONFIG_AIR_RAW": "n",
+    "CONFIG_BACKLIGHT_TEST": "n",
     "CONFIG_DEBUGLINK": "n",
+}
+BUILD_PROFILES = {
+    "clean": {},
+    "debug": {
+        "CONFIG_AIR_RAW": "y",
+        "CONFIG_BACKLIGHT_TEST": "y",
+        "CONFIG_DEBUGLINK": "y",
+    },
 }
 
 
@@ -70,37 +79,36 @@ def prepare():
     run("git", "submodule", "update", "--init", "--depth=1", "--jobs=4",
         *(f"third_party/{name}" for name in STM32_SUBMODULES), cwd=tree)
     for patch in sorted((ROOT / "patches").glob("*.patch")):
-        run("git", "apply", "-C1" if patch.name.startswith("01-") else "--binary", patch, cwd=tree)
+        run("git", "apply", "--recount", "-C1" if patch.name.startswith("01-") else "--binary", patch, cwd=tree)
     run(sys.executable, "tools/i18n.py", "--sync", cwd=tree)
     shutil.copyfile(ROOT / "AUTHORS", tree / "AUTHORS")
     return source, tree
 
 
-def package_variant(tree, out, power, commit, git_time, jobs, env):
-    build = f"build/uv390-{power}"
-    if env.get("CONFIG_AIR_RAW") == "y":
-        build += "-air-raw"
+def package_variant(tree, out, power, profile, commit, git_time, jobs, env):
+    build = f"build/uv390-{power}-{profile}"
     suffix = "-10w" if power == "10w" else ""
+    version = f"uv390-{commit[:8]}-{profile}"
     run("make", "--no-print-directory", "-s", f"-j{jobs}", f"BOARD={BOARD}", f"POWER={power}",
         f"BUILD={build}", f"GITVERSION={commit[:8]}", "GITDIRTY=", f"RFOUNDRY_GIT_TIME={git_time}",
         "all", "stack-check", cwd=tree, env=env)
     run(sys.executable, "tools/release.py", "--board", BOARD, "--build-option", f"POWER={power}",
-        "--version", f"uv390-{commit[:8]}", "--git", commit,
+        "--version", version, "--git", commit,
         "--bin", f"{build}/rfoundry_{BOARD}{suffix}.bin", "--out", out, cwd=tree, env=env)
-    manifest = json.loads((out / f"rfoundry-{BOARD}{suffix}-uv390-{commit[:8]}.json").read_text())
+    manifest = json.loads((out / f"rfoundry-{BOARD}{suffix}-{version}.json").read_text())
     features = set(manifest["features"].split(","))
-    if env.get("CONFIG_AIR_RAW") == "y" and "AIR_RAW" not in features:
-        raise SystemExit("Diagnostic image missing AIR_RAW")
-    if env.get("CONFIG_DEBUGLINK") != "y" and "DEBUGLINK" in features:
-        raise SystemExit("Production image unexpectedly includes DEBUGLINK")
+    if profile == "debug" and not {"AIR_RAW", "BACKLIGHT_TEST", "DEBUGLINK"}.issubset(features):
+        raise SystemExit("Debug image is missing its diagnostic features")
+    if profile == "clean" and {"AIR_RAW", "BACKLIGHT_TEST", "DEBUGLINK"} & features:
+        raise SystemExit("Clean image unexpectedly includes diagnostic features")
     if env.get("CONFIG_SATELLITE_TLE") != "y" and "SATELLITE_TLE" in features:
-        raise SystemExit("Production image unexpectedly includes Satellite TLE")
+        raise SystemExit(f"{profile} image unexpectedly includes Satellite TLE")
     required_features = {"MONITOR_SCAN", "CW", "P25_ADP"}
     if env.get("CONFIG_SATELLITE_TLE") == "y":
         required_features.add("SATELLITE_TLE")
     if (manifest["board"] != BOARD or manifest["build_options"]["POWER"] != power
             or not required_features.issubset(features)):
-        raise SystemExit(f"The {power} package is missing its standard signal tools or has the wrong board")
+        raise SystemExit(f"The {power} {profile} package is missing standard features or has the wrong board")
 
 
 def main():
@@ -109,21 +117,23 @@ def main():
     parser.add_argument("--cross", default=os.environ.get("CROSS", "arm-none-eabi-"))
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 2, 8))
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
-    parser.add_argument("--air-raw", action="store_true", help="build the optional AIR_RAW diagnostic image")
+    parser.add_argument("--air-raw", action="store_true",
+                        help="build only the debug profile, in dist/air-raw")
     args = parser.parse_args()
     compiler = shutil.which(args.cross + "gcc")
     if compiler is None:
         parser.error(f"{args.cross}gcc is missing. Install Arm GNU Toolchain or pass --cross.")
+    compiler_version = subprocess.check_output((compiler, "--version"), text=True).splitlines()[0]
+    if "15.2.1" not in compiler_version:
+        parser.error(f"Arm GCC 15.2.1 is required; found: {compiler_version}")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
 
-    if args.air_raw:
-        BUILD_FEATURES.update(CONFIG_AIR_RAW="y", CONFIG_DEBUGLINK="y")
     source, tree = prepare()
     commit = revision(ROOT, "rev-parse", "HEAD")
     git_time = revision(ROOT, "show", "-s", "--format=%ct", commit)
     run("git", "fetch", "-q", "--depth=1", ROOT, commit, cwd=tree)
-    env = {**os.environ, **BUILD_FEATURES, "CROSS": str(Path(compiler).absolute())[:-3]}
+    env = {**os.environ, "CROSS": str(Path(compiler).absolute())[:-3]}
     out = args.out.resolve() / "air-raw" if args.air_raw else args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     for stale in out.glob("rfoundry-*"):
@@ -133,8 +143,11 @@ def main():
         if stale.exists():
             stale.unlink()
     powers = (args.power,) if args.power else POWER_OPTIONS
-    for power in powers:
-        package_variant(tree, out, power, commit, git_time, args.jobs, env)
+    profiles = ("debug",) if args.air_raw else tuple(BUILD_PROFILES)
+    for profile in profiles:
+        profile_env = {**env, **BASE_FEATURES, **BUILD_PROFILES[profile]}
+        for power in powers:
+            package_variant(tree, out, power, profile, commit, git_time, args.jobs, profile_env)
 
     shutil.copyfile(source / "LICENSE", out / "LICENSE-GPL.txt")
     shutil.copyfile(tree / "LICENSE", out / "LICENSE-RadioFoundry.txt")
@@ -148,8 +161,9 @@ def main():
         shutil.copyfile(tree / "core" / name / "THIRD_PARTY", notices / f"{name}.txt")
     provenance = {"port": commit, "dm32-nxdn-p25": SOURCE_COMMIT,
                   "shared_enhancements": SHARED_ENHANCEMENTS_COMMIT, "radiofoundry": RFOUNDRY_COMMIT,
-                  "arm_gcc": subprocess.check_output((compiler, "--version"), text=True).splitlines()[0],
-                  "power": powers, "feature_overrides": BUILD_FEATURES, "radio_tested": False}
+                  "arm_gcc": compiler_version,
+                  "power": powers, "profiles": {name: {**BASE_FEATURES, **BUILD_PROFILES[name]} for name in profiles},
+                  "radio_tested": False}
     (out / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
 
 

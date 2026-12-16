@@ -26,16 +26,18 @@ Gracias a [PEAKT0P](https://github.com/donttellmeimcute/MD-UV390-firmware/issues
 
 | Modelo | Opción | Nombre de imagen |
 | --- | --- | --- |
-| MD-UV390 de 5 W | `POWER=5w` | `rfoundry-mduv380-uv390-<commit>.bin` |
-| MD-UV390 Plus de 10 W | `POWER=10w` | `rfoundry-mduv380-10w-uv390-<commit>.bin` |
+| MD-UV390 de 5 W | `POWER=5w` | `rfoundry-mduv380-uv390-<commit>-<perfil>.bin` |
+| MD-UV390 Plus de 10 W | `POWER=10w` | `rfoundry-mduv380-10w-uv390-<commit>-<perfil>.bin` |
 
 Confirma la potencia con la etiqueta del radio o su caja. El selector de banda del amplificador y la retroiluminación intercambian pines entre ambas placas. El marcador de la memoria de fábrica es ambiguo y aparece como aviso en Diagnóstico. La compilación usa el mapa de pines y las tablas de potencia de cada placa y conserva la protección que exige calibración de fábrica válida para transmitir.
 
 ## Compilación
 
-Instala Git, Python 3, GNU Make y Arm GNU Toolchain 15.2.Rel1 (GCC 15.2.1). Desde la raíz ejecuta `python3 build.py` para compilar las dos imágenes o `python3 build.py --power 10w` para compilar solo una. `--cross` permite indicar la ruta al prefijo `arm-none-eabi-`. Las imágenes normales desactivan `CONFIG_AIR_RAW`, `CONFIG_DEBUGLINK` y `CONFIG_SATELLITE_TLE`; se excluyen la interfaz de diagnóstico y la carga de TLE/Satellite Tracking. `--air-raw` es una opción explícita para generar una imagen de diagnóstico separada.
+Instala Git, Python 3, GNU Make y Arm GNU Toolchain 15.2.Rel1 (GCC 15.2.1). `python3 build.py` compila cuatro imágenes: perfiles `clean` y `debug` para 5 W y 10 W. Cada imagen se entrega con su manifiesto JSON compatible con el web flasher. Usa `python3 build.py --power 10w` para compilar solo la potencia de 10 W; `--cross` permite indicar la ruta al prefijo `arm-none-eabi-`.
 
-El programa prepara el código de DM32-nxdn-p25 en el commit `f72c12bdd51845379db373ddcb5a7e7f4395e67c`, conserva su revisión de RadioFoundry y aplica los cambios de este repositorio. `dist/` contiene los binarios, manifiestos, sumas SHA-256, procedencia y avisos de licencia. GitHub Actions publica las imágenes como artefactos de compilación. Ambas variantes se identifican como **Experimentales** en el flasher.
+El perfil `clean` desactiva `CONFIG_AIR_RAW`, `CONFIG_BACKLIGHT_TEST`, `CONFIG_DEBUGLINK` y `CONFIG_SATELLITE_TLE`. El perfil `debug` activa DEBUGLINK, AIR_RAW y la página **Settings → Advanced → Backlight tests** para medir el PWM de la retroiluminación; es una imagen de diagnóstico. `--air-raw` compila solo el perfil debug dentro de `dist/air-raw/`.
+
+El programa prepara el código de DM32-nxdn-p25 en el commit `f72c12bdd51845379db373ddcb5a7e7f4395e67c`, conserva su revisión de RadioFoundry y aplica los cambios de este repositorio. `dist/` contiene los binarios, manifiestos, sumas SHA-256, procedencia y avisos de licencia. GitHub Actions publica las imágenes como artefactos de compilación. Carga el manifiesto JSON correspondiente en el [web flasher](https://donttellmeimcute.github.io/dm32-web-cps-flasher/en/index.html); los cuatro perfiles se identifican como **Experimentales**.
 
 ## Ajustes de audio y pantalla
 

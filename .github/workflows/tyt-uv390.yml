@@ -28,7 +28,7 @@ concurrency:
 jobs:
   firmware:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install the Arm compiler
@@ -42,7 +42,7 @@ jobs:
           tar -xf "$archive"
           echo "$RUNNER_TEMP/${archive%.tar.xz}/bin" >> "$GITHUB_PATH"
           echo "CROSS=$RUNNER_TEMP/${archive%.tar.xz}/bin/arm-none-eabi-" >> "$GITHUB_ENV"
-      - name: Build and check both models
+      - name: Build clean and debug images for both models
         run: python3 build.py --jobs 4
       - name: Run the host simulator and regression tests
         run: make -C .build/firmware/tests/host -j4
@@ -71,7 +71,7 @@ jobs:
         working-directory: dist
       - uses: actions/upload-artifact@v4
         with:
-          name: md-uv390-5w-and-10w
+          name: md-uv390-clean-debug-5w-and-10w
           path: dist/
           if-no-files-found: error
 
@@ -84,9 +84,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: md-uv390-5w-and-10w
+          name: md-uv390-clean-debug-5w-and-10w
           path: dist
-      - name: Publish both power variants
+      - name: Publish clean and debug images
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -104,12 +104,12 @@ jobs:
           fi
           cd dist
           sha256sum --check SHA256SUMS
-          package="TYT-MD-UV390-5W-and-10W-$tag.zip"
+          package="TYT-MD-UV390-clean-debug-5W-and-10W-$tag.zip"
           python3 -m zipfile -c "../$package" *
           gh release create "$tag" --target "$GITHUB_SHA" --prerelease \
-            --title "TYT MD-UV390 5 W y MD-UV390 Plus 10 W · Experimental" \
+            --title "TYT MD-UV390 clean + debug · 5 W and 10 W · Experimental" \
             --notes-file - "../$package" SHA256SUMS provenance.json rfoundry-*.bin rfoundry-*.json <<'NOTES'
-          Compilación experimental de lyra XE1POC para el TYT MD-UV390, basada en RadioFoundry. Selecciona el binario de tu potencia. El nombre con `-10w-` corresponde al Plus de 10 W. El ZIP contiene las dos imágenes, sus manifiestos y licencias.
+          Compilación experimental de lyra XE1POC para el TYT MD-UV390, basada en RadioFoundry. Se incluyen perfiles clean y debug para las variantes de 5 W y 10 W. Cada imagen tiene su manifiesto JSON compatible con el web flasher; el perfil debug añade DEBUGLINK, AIR_RAW y Backlight tests. El nombre con `-10w-` corresponde al Plus de 10 W. El ZIP contiene las cuatro imágenes, sus manifiestos y licencias.
 
           Frequency Scan (Escaneo cercano) y Morse forman parte de las imágenes estándar de 5 W y 10 W. Frequency Scan barre las bandas RX activas por pasos y RSSI, prueba los modos elegidos y permite escuchar o guardar RX Only. No es un contador instantáneo de banda ancha ni mide distancia. Mantiene un bloqueo de transmisión en el controlador mientras posee el receptor. Morse incluye práctica local, recepción de portadoras manipuladas y envío explícito de tonos FM F2A; no decodifica tonos de audio sobre una portadora FM continua. Las pruebas del núcleo y del controlador con pines/registros simulados cubren ambas variantes, cancelación y bloqueo RX. La comprobación física de RF sigue pendiente.
 
