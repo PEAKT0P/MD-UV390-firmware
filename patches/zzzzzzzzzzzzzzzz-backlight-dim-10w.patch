@@ -1,0 +1,57 @@
+diff --git a/core/radio/battery.c b/core/radio/battery.c
+--- a/core/radio/battery.c
++++ b/core/radio/battery.c
+@@ -70,8 +70,16 @@
+ 		return 0;
+ 	}
+ 	if (dim_s != 0 && idle_ms >= (uint32_t)dim_s * 1000u) {
++#if defined(RFOUNDRY_POWER_10W) && RFOUNDRY_POWER_10W
++		// The 10 W panel lights only above UVF_BL_FLOOR_10W (boards/uv380_family/backlight_uvf.h), so its
++		// visible range is Brightness 10..100: keep 72 % of it (dim by ~28 %) at every Brightness. A fifth of
++		// the percent (the 5 W rule) landed near that floor and the screen went almost dark
++		uint8_t dim = (uint8_t)(10u + (uint32_t)(pct > 10u ? pct - 10u : 0u) * 72u / 100u);
++		pct = dim;
++#else
+ 		uint8_t dim = pct / 5;
+ 		pct = dim < 5 ? 5 : dim;
++#endif
+ 	}
+ 	if (level != BATT_OK && pct > BATT_DIM_PCT) {
+ 		pct = BATT_DIM_PCT;
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -853,11 +853,21 @@
+ 	}
+ 
+ 	// Backlight
++#if defined(RFOUNDRY_POWER_10W) && RFOUNDRY_POWER_10W
++	// dim keeps 72 % of the 10 W panel's visible range (Brightness 10..100), at every Brightness
++	CHECK(batt_backlight_pct(10, 30, 120, 30000, BATT_OK) == 10);
++	CHECK(batt_backlight_pct(20, 30, 120, 30000, BATT_OK) == 17);
++	CHECK(batt_backlight_pct(50, 30, 120, 30000, BATT_OK) == 38);
++	CHECK(batt_backlight_pct(80, 30, 120, 30000, BATT_OK) == 60);
++	CHECK(batt_backlight_pct(90, 30, 120, 30000, BATT_OK) == 67);
++	CHECK(batt_backlight_pct(100, 30, 120, 30000, BATT_OK) == 74);
++#else
+ 	CHECK(batt_backlight_pct(80, 30, 120, 0, BATT_OK) == 80);
+ 	CHECK(batt_backlight_pct(80, 30, 120, 30000, BATT_OK) == 16);
+ 	CHECK(batt_backlight_pct(10, 30, 120, 30000, BATT_OK) == 5);
+ 	CHECK(batt_backlight_pct(80, 30, 120, 120000, BATT_OK) == 0);
+ 	CHECK(batt_backlight_pct(80, 0, 0, 999999, BATT_OK) == 80);
++#endif
+ 	CHECK(batt_backlight_pct(80, 30, 120, 0, BATT_LOW) == BATT_DIM_PCT);
+ }
+ 
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -548,7 +548,7 @@
+ TESTS   += radioFeaturesTestNoAm
+ radioFeaturesTestNoAm: $(RFTEST) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(wildcard $(CORE)/usbaudio/*.h)
+ 	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_HOTSPOT=0 -DCONFIG_APRS=0 \
+-		-DCONFIG_NET_USRP=1 -DCONFIG_AM_RX=0 -o $@ $(RFTEST) -lm
++		-DCONFIG_NET_USRP=1 -DCONFIG_AM_RX=0 -DRFOUNDRY_POWER_10W=1 -o $@ $(RFTEST) -lm
+ 
+ run: run-vfo-noam
+ run-vfo-noam: radioFeaturesTestNoAm
