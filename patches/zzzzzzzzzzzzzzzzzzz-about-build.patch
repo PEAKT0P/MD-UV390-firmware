@@ -1,0 +1,25 @@
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -6446,9 +6446,10 @@
+ static uint16_t about_first;	// first line shown
+ static uint16_t about_max;	// the largest first line (from the last draw)
+ 
+-// The text's bytes: the two lists make generated, this build's font lines, and 296 for the rest (the version lines,
+-// the labels, and 35 for a translation's longer ones). A fixed size cut the last lines off where the lists are long
+-#define ABOUT_TEXT_MAX (296u + RFOUNDRY_ABOUT_LIST_BYTES + (CONFIG_FONT_AA ? 32u : 0u) + (CONFIG_LANG_ZH ? 48u : 0u))
++// The text's bytes: the two lists make generated, this build's font lines, and 320 for the rest (the version lines,
++// the labels, the build credit, and 35 for a translation's longer ones). A fixed size cut the last lines off where the
++// lists are long
++#define ABOUT_TEXT_MAX (320u + RFOUNDRY_ABOUT_LIST_BYTES + (CONFIG_FONT_AA ? 32u : 0u) + (CONFIG_LANG_ZH ? 48u : 0u))
+ 
+ static const char *about_text(void)
+ {
+@@ -6472,6 +6473,8 @@
+ 	}
+ 	sb_str(&b, TR(ABOUT_BODY_BUILD, "Build: "));
+ 	sb_str(&b, RFOUNDRY_GIT);
++	// this rebuild's credit after the commit (plain ASCII, not translated): "Build: <commit> (PEAKT0P)"
++	sb_str(&b, " (PEAKT0P)");
+ 	// the commit's date (UTC; a dirty build's: the build's), which the web editor's update notice compares with a
+ 	// release's
+ 	if (RFOUNDRY_GIT_DATE[0] != '\0') {
