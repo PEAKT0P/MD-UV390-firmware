@@ -1,0 +1,921 @@
+diff --git a/boards/mduv380/board.c b/boards/mduv380/board.c
+index 5307614..87a9577 100644
+--- a/boards/mduv380/board.c
++++ b/boards/mduv380/board.c
+@@ -116,6 +116,12 @@ static bool rx_ext_on;
+ static const band_t bands[] = {
+ 	{ 136000000, 174000000, true },
+ 	{ 400000000, 480000000, true },
++#if CONFIG_AM_RX
++	// The air band below the 134 MHz row, receive only and always on (not behind "RX past bands"): the synthesizer locks
++	// there (127.7 MHz was heard on older firmware) but it is outside the data sheet's table 5-1, so the input filters
++	// and the sensitivity fall off. It is AM by its frequency and never transmitted (radio_am_tx_refused)
++	{ 118000000, 134000000, false },
++#endif
+ #if CONFIG_RX_EXT
+ 	// Receive only past the rated bands, while the user turns it on: the AT1846S data sheet. Keep these last
+ 	{ 134000000, 136000000, false },
+@@ -180,11 +186,12 @@ static const hal_cps_t cps = {
+ const board_t board = {
+ 	.name = BOARD_NAME,
+ 	// CAP_GPS: the G models; board_t.gps says whether this one has the module (hardware-mduv380.md 9)
+-	.caps = CAP_KEYPAD | CAP_ENCODER | CAP_VOLUME_POT | (CONFIG_GPS ? CAP_GPS : 0) | (CONFIG_DMR ? CAP_DMR : 0),
++	.caps = CAP_KEYPAD | CAP_ENCODER | CAP_VOLUME_POT | (CONFIG_GPS ? CAP_GPS : 0) | (CONFIG_DMR ? CAP_DMR : 0) |
++		(CONFIG_AM_RX ? CAP_AM_RX : 0),
+ 	.bands = bands,
+ 	.band_count = sizeof(bands) / sizeof(bands[0]),
+ #if CONFIG_RX_EXT
+-	.rx_ext_count = 3,
++	.rx_ext_count = 3,	// 134-136, 200-260, 480-520 (the last bands[] entries); the air band above them is always on
+ 	.rx_ext_on = &rx_ext_on,
+ #endif
+ 	.power_count = sizeof(power_names) / sizeof(power_names[0]),
+diff --git a/boards/mduv380/config.mk b/boards/mduv380/config.mk
+index 2af919f..eb8faed 100644
+--- a/boards/mduv380/config.mk
++++ b/boards/mduv380/config.mk
+@@ -25,8 +25,9 @@ MAXIMAL_SKIP := NET_PPP APRS_IGATE
+ # docs/build-config.md, "Unsupported, not written, unconfirmed"): ci's maximal configuration leaves these off
+ BOARD_UNSUPPORTED += FONT_XL	# the 160x128 panel is too small for the large font (it is for 240 px and wider)
+ BOARD_UNSUPPORTED += FONT_BIG	# the 9x18 font is drawn only on panels 220 px and wider; this one is 160x128
+-CONFIG_AM_RX ?= n
+-BOARD_UNSUPPORTED += AM_RX	# no air band receiver: the AT1846S is FM only (docs/spec/airband-and-broadcast.md)
++# Air band AM in software: the AT1846S has no AM detector, so the board takes the carrier's envelope from its RSSI
++# (boards/uv380_family/am_uvf.c), or leaves the FM discriminator's leak (docs/spec/airband-and-broadcast.md). Experimental
++CONFIG_AM_RX ?= y
+ CONFIG_BCAST_FM ?= n
+ BOARD_UNSUPPORTED += BCAST_FM	# no broadcast receiver (docs/spec/airband-and-broadcast.md)
+ BOARD_UNSUPPORTED += NAND_STORAGE	# the data flash is a 16 MB SPI NOR (docs/spec/hardware-mduv380.md, the overview)
+diff --git a/boards/uv380_family/am_uvf.c b/boards/uv380_family/am_uvf.c
+new file mode 100644
+index 0000000..1b4fdb4
+--- /dev/null
++++ b/boards/uv380_family/am_uvf.c
+@@ -0,0 +1,388 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// UV380 family air band AM receive, in software (CONFIG_AM_RX; docs/spec/airband-and-broadcast.md).
++//
++// The AT1846S has no AM detector: its discriminator removes the carrier's amplitude. What it does report is the signal
++// strength (register 0x1B, high byte, about 1.2 dB a step, its low-pass bypassed by init: hardware-dm1701.md 5.9). A
++// task reads that as fast as the I2C3 bus allows, in bursts of about a millisecond with a tick of rest between them
++// (the idle task feeds the watchdog), and stamps each reading with the microsecond clock. Every 20 ms the I2S stream's
++// block callback resamples those readings to 8 kHz, takes the linear amplitude, and detects: audio = (a - mean) / mean
++// is the modulation depth, so the carrier's own level is divided out (the AGC of an AM receiver) before a peak
++// follower scales the voice and two one-pole filters cut below 150 Hz and above 2 kHz.
++//
++// HYPOTHESIS (not bench-checked): the chip refreshes 0x1B often enough, and unfiltered enough, for speech. If it refreshes
++// once every 10 ms the result is a rumble; the debug image's diagnostics show the readings and changes a second.
++// The other choice, "AM via FM leak" (Settings), leaves the FM audio alone: whatever the discriminator lets through.
++#include "uvf.h"
++#include "config.h"
++
++#if CONFIG_AM_RX
++#if !CONFIG_DMR
++#error "AM receive plays through the PCM stream (CONFIG_DMR)"
++#endif
++#include "hal_time.h"
++#include "FreeRTOS.h"
++#include "task.h"
++#include "radio/beep.h"
++
++#include <math.h>
++#include <string.h>
++
++#define AM_RING		256u			// readings kept: about 80 ms at 3 kHz
++#define AM_MASK		(AM_RING - 1u)
++#define AM_LATENCY_US	30000u			// the playback runs this far behind the newest reading
++#define AM_BURST_US	1000u			// reading time before one tick of rest
++#define AM_SAMPLE_US	125u			// 8 kHz
++#define AM_TASK_STACK	320u			// words
++#define AM_TASK_PRIORITY 2			// above the UI, below input, radio and the audio task
++
++// ln(10) / 20 x 32 / 27: one chip unit is 32/27 dB at VHF (hardware-dm1701.md 5.9)
++#define AM_NEPER_PER_UNIT	0.13644f
++
++#define AM_MEAN_ALPHA		0.0006f		// carrier level follower, about 0.2 s
++#define AM_PEAK_DECAY		0.9998f		// audio peak follower, about 0.6 s
++#define AM_PEAK_FLOOR		0.15f		// weaker modulation than this is not boosted further
++#define AM_OUT_LEVEL		9000.0f
++#define AM_LP_ALPHA		0.75f		// two of them in a row, about 1.7 kHz each at 8 kHz: the readings come at about 3.5 kHz
++#define AM_ENV_ATTACK		0.20f		// the gate's envelope of the modulation: about 0.6 ms up
++#define AM_ENV_RELEASE		0.010f		// and 12 ms down
++#define AM_NF_RISE		0.0002f		// the noise floor under that envelope rises in about a second, falls at once
++#define AM_NF_START		0.10f
++#define AM_GATE_UP		0.05f		// the gate opens in about 2.5 ms and closes in 30 ms
++#define AM_GATE_DOWN		0.004f
++#define AM_HP_ALPHA		0.11f		// the lowpass whose output is subtracted: about 150 Hz
++
++static uint32_t ring_t[AM_RING];
++static float ring_a[AM_RING];
++static volatile uint32_t wr;			// readings stored since the start
++static volatile bool run;
++static volatile bool gate_open;
++static bool streaming;
++static bool routed;
++static TaskHandle_t task;
++
++// Audio side (the I2S audio task) state
++static bool sync;
++static uint32_t rd, play;
++static float mean, peak, lp, lp2, hp, env, nf, gate;
++
++// Counters for the diagnostics: a second's window
++static volatile uint32_t reads, changes, rate_reads, rate_changes, window_ms;
++static uint8_t last_raw;
++static volatile uint32_t refused;
++#if CONFIG_DEBUGLINK
++#define AM_SURVEY_MS	8000u
++typedef struct {
++	uint16_t last, lo, hi, chg;
++} survey_t;
++static survey_t sv[0x7F];
++static int8_t sv_corr[0x7F];	// correlation x 100 of the register with the RSSI byte, read back to back
++static volatile bool surveying;
++static uint32_t survey_t0;
++static uint8_t survey_reg;
++static bool sv_open;
++static float c_n, c_sx, c_sy, c_sxx, c_syy, c_sxy, c_x0, c_y0;
++#endif
++
++bool uvf_rf_read_signal(uint8_t *rssi, uint8_t *noise);	// radio_uvf.c
++bool uvf_rf_read_reg(uint8_t reg, uint16_t *val);
++void uvf_speaker_pcm(bool on);					// radio_uvf.c
++
++#if CONFIG_DEBUGLINK
++static void sv_corr_close(void)
++{
++	if (sv_open && survey_reg != 0x1Bu && c_n > 8.0f) {
++		float vx = c_sxx - c_sx * c_sx / c_n, vy = c_syy - c_sy * c_sy / c_n;
++		float cv = c_sxy - c_sx * c_sy / c_n;
++		if (vx > 0.0f && vy > 0.0f) {
++			sv_corr[survey_reg] = (int8_t)(100.0f * cv / sqrtf(vx * vy));
++		}
++	}
++	c_n = c_sx = c_sy = c_sxx = c_syy = c_sxy = 0.0f;
++	sv_open = false;
++}
++#endif
++
++static void am_task(void *arg)
++{
++	(void)arg;
++	for (;;) {
++		if (!run) {
++			ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++			continue;
++		}
++		uint32_t t0 = hal_micros();
++#if CONFIG_DEBUGLINK
++		if (surveying) {
++			// One register per slice of the survey, each read back to back with 0x1B: the register that follows the
++			// RSSI byte shows a high correlation even on the noise alone (a finer scale of the same power would)
++			uint32_t el = hal_millis() - survey_t0;
++			uint8_t want = (uint8_t)(el / (AM_SURVEY_MS / 0x7Fu));
++			if (want > 0x7Eu) {
++				want = 0x7Eu;
++			}
++			do {
++				if (want != survey_reg || !sv_open) {
++					sv_corr_close();
++					survey_reg = want;
++					sv_open = true;
++				}
++				uint16_t v, vr;
++				if (!uvf_rf_read_reg(survey_reg, &v) || !uvf_rf_read_reg(0x1B, &vr)) {
++					refused++;
++					break;
++				}
++				survey_t *s = &sv[survey_reg];
++				if (s->chg == 0 && s->lo == 0 && s->hi == 0) {
++					s->lo = s->hi = v;
++				} else if (v != s->last) {
++					s->chg++;
++				}
++				s->last = v;
++				if (v < s->lo) {
++					s->lo = v;
++				}
++				if (v > s->hi) {
++					s->hi = v;
++				}
++				if (c_n == 0.0f) {
++					c_x0 = (float)(vr >> 8);
++					c_y0 = (float)v;
++				}
++				float dx = (float)(vr >> 8) - c_x0, dy = (float)v - c_y0;
++				c_n += 1.0f;
++				c_sx += dx;
++				c_sy += dy;
++				c_sxx += dx * dx;
++				c_syy += dy * dy;
++				c_sxy += dx * dy;
++			} while (run && (uint32_t)(hal_micros() - t0) < AM_BURST_US);
++			if (el >= AM_SURVEY_MS) {
++				sv_corr_close();
++				surveying = false;
++			}
++			vTaskDelay(1);
++			continue;
++		}
++#endif
++		do {
++			uint8_t rssi, nz;
++			if (!uvf_rf_read_signal(&rssi, &nz)) {
++				refused++;
++				break;		// a transmission or the bus is busy: rest a tick
++			}
++			uint32_t t = hal_micros();
++			uint32_t w = wr;
++			ring_t[w & AM_MASK] = t;
++			ring_a[w & AM_MASK] = expf(AM_NEPER_PER_UNIT * (float)rssi);
++			__atomic_store_n(&wr, w + 1u, __ATOMIC_RELEASE);
++			reads++;
++			if (rssi != last_raw) {
++				changes++;
++				last_raw = rssi;
++			}
++		} while (run && (uint32_t)(hal_micros() - t0) < AM_BURST_US);
++		uint32_t now = hal_millis();
++		if (now - window_ms >= 1000u) {
++			window_ms = now;
++			rate_reads = reads;
++			rate_changes = changes;
++			reads = 0;
++			changes = 0;
++		}
++		vTaskDelay(1);
++	}
++}
++
++static void route(bool on)
++{
++	if (on != routed) {
++		routed = on;
++		uvf_speaker_pcm(on);
++	}
++}
++
++// Where the playback starts (or starts again): AM_LATENCY_US behind the newest reading
++static void resync(uint32_t w)
++{
++	uint32_t newest = ring_t[(w - 1u) & AM_MASK];
++	play = newest - AM_LATENCY_US;
++	uint32_t i = w - 1u;
++	uint32_t limit = w > AM_RING - 8u ? w - (AM_RING - 8u) : 0u;
++	while (i > limit && (int32_t)(ring_t[i & AM_MASK] - play) > 0) {
++		i--;
++	}
++	rd = i;
++	mean = ring_a[i & AM_MASK];
++	sync = true;
++}
++
++// The I2S stream's 20 ms block (audio task): the detector
++static void am_block(const int16_t *mic, int16_t *spk, void *ctx)
++{
++	(void)mic;
++	(void)ctx;
++	uint32_t w = __atomic_load_n(&wr, __ATOMIC_ACQUIRE);
++	bool open = gate_open;
++	memset(spk, 0, AUDIO_BLOCK_SAMPLES * sizeof(int16_t));
++	if (run && w >= 8u) {
++		uint32_t newest = ring_t[(w - 1u) & AM_MASK];
++		int32_t lag = (int32_t)(newest - play);
++		if (!sync || lag < 2000 || lag > 120000 || w - rd > AM_RING - 8u) {
++			resync(w);
++		}
++		for (uint32_t k = 0; k < AUDIO_BLOCK_SAMPLES; k++) {
++			uint32_t tgt = play + k * AM_SAMPLE_US;
++			while (rd + 1u < w && (int32_t)(ring_t[(rd + 1u) & AM_MASK] - tgt) <= 0) {
++				rd++;
++			}
++			float a = ring_a[rd & AM_MASK];
++			if (rd + 1u < w) {
++				uint32_t t0 = ring_t[rd & AM_MASK];
++				int32_t span = (int32_t)(ring_t[(rd + 1u) & AM_MASK] - t0);
++				if (span > 0) {
++					float f = (float)(int32_t)(tgt - t0) / (float)span;
++					f = f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
++					a += (ring_a[(rd + 1u) & AM_MASK] - a) * f;
++				}
++			}
++			mean += (a - mean) * AM_MEAN_ALPHA;
++			float x = mean > 0.0f ? (a - mean) / mean : 0.0f;
++			float ax = x < 0.0f ? -x : x;
++			peak = ax > peak ? ax : peak * AM_PEAK_DECAY;
++			// The gate: the 1.2 dB steps of the RSSI make a hiss of about a few percent of "modulation" that the AGC would
++			// raise to full scale between the words. It opens when the fast envelope clears a floor learned from its own minimum
++			env += (ax - env) * (ax > env ? AM_ENV_ATTACK : AM_ENV_RELEASE);
++			nf = env < nf ? env : nf + (env - nf) * AM_NF_RISE;
++			float g_lo = 1.5f * nf + 0.02f, g_hi = 2.5f * nf + 0.06f;
++			float g = (env - g_lo) / (g_hi - g_lo);
++			g = g < 0.0f ? 0.0f : g > 1.0f ? 1.0f : g;
++			gate += (g - gate) * (g > gate ? AM_GATE_UP : AM_GATE_DOWN);
++			float y = x * gate * (AM_OUT_LEVEL / (peak > AM_PEAK_FLOOR ? peak : AM_PEAK_FLOOR));
++			lp += (y - lp) * AM_LP_ALPHA;
++			lp2 += (lp - lp2) * AM_LP_ALPHA;
++			hp += (lp2 - hp) * AM_HP_ALPHA;
++			float o = lp2 - hp;
++			o = o > 28000.0f ? 28000.0f : o < -28000.0f ? -28000.0f : o;
++			if (open) {
++				spk[k] = (int16_t)o;
++			}
++		}
++		// The clocks differ by some ppm: a slow servo keeps the playback AM_LATENCY_US behind the newest reading
++		int32_t servo = (lag - (int32_t)AM_LATENCY_US) / 16;
++		servo = servo > 400 ? 400 : servo < -400 ? -400 : servo;
++		play += AUDIO_BLOCK_SAMPLES * AM_SAMPLE_US + (uint32_t)servo;
++	}
++	bool beeping = beep_mix(spk);
++	route((open && run && w >= 8u && sync) || beeping);	// no readings, no open amplifier hissing
++}
++
++bool uvf_am_start(bool open)
++{
++	if (run) {
++		gate_open = open;
++		return true;
++	}
++	wr = 0;
++	sync = false;
++	peak = lp = lp2 = hp = mean = env = gate = 0.0f;
++	nf = AM_NF_START;
++	gate_open = open;
++	last_raw = 0;
++	reads = changes = rate_reads = rate_changes = 0;
++	refused = 0;
++#if CONFIG_DEBUGLINK
++	memset(sv, 0, sizeof(sv));
++	survey_reg = 0;
++	memset(sv_corr, 0, sizeof(sv_corr));
++	c_n = c_sx = c_sy = c_sxx = c_syy = c_sxy = 0.0f;
++	sv_open = false;
++	survey_t0 = hal_millis();
++	surveying = true;
++#endif
++	window_ms = hal_millis();
++	if (task == NULL && xTaskCreate(am_task, "am", AM_TASK_STACK, NULL, AM_TASK_PRIORITY, &task) != pdPASS) {
++		task = NULL;
++		return false;
++	}
++	run = true;
++	streaming = uvf_audio.start(am_block, NULL);
++	if (!streaming) {
++		run = false;
++		return false;
++	}
++	xTaskNotifyGive(task);
++	return true;
++}
++
++void uvf_am_stop(void)
++{
++	if (!run && !streaming) {
++		return;
++	}
++	run = false;
++	gate_open = false;
++	if (streaming) {
++		uvf_audio.stop();
++		streaming = false;
++	}
++	if (routed) {
++		routed = false;
++		uvf_speaker_pcm(false);
++	}
++}
++
++bool uvf_am_active(void)
++{
++	return run && streaming;
++}
++
++void uvf_am_gate(bool open)
++{
++	gate_open = open;
++}
++
++void uvf_am_diag(uint32_t *readings, uint32_t *changed)
++{
++	*readings = rate_reads;
++	*changed = rate_changes;
++}
++
++uint32_t uvf_am_refused(void)
++{
++	return refused;
++}
++
++#if CONFIG_DEBUGLINK
++bool uvf_am_surveying(void)
++{
++	return surveying;
++}
++
++// The rank-th register (0 = the best) by how well it follows the RSSI byte (|correlation|), 0x1B itself left out
++bool uvf_am_survey_rank(unsigned rank, uint8_t *reg, uint16_t *chg, int8_t *corr)
++{
++	bool taken[0x7F] = { false };
++	taken[0x1B] = true;
++	int best = -1;
++	for (unsigned k = 0; k <= rank; k++) {
++		best = -1;
++		for (int i = 0; i < 0x7F; i++) {
++			int ai = sv_corr[i] < 0 ? -sv_corr[i] : sv_corr[i];
++			int ab = best < 0 ? 0 : (sv_corr[best] < 0 ? -sv_corr[best] : sv_corr[best]);
++			if (!taken[i] && (best < 0 || ai > ab)) {
++				best = i;
++			}
++		}
++		if (best < 0) {
++			return false;
++		}
++		taken[best] = true;
++	}
++	*reg = (uint8_t)best;
++	*chg = sv[best].chg;
++	*corr = sv_corr[best];
++	return true;
++}
++#endif
++#endif
+diff --git a/boards/uv380_family/diag_uvf.c b/boards/uv380_family/diag_uvf.c
+index ddfe613..9b024e8 100644
+--- a/boards/uv380_family/diag_uvf.c
++++ b/boards/uv380_family/diag_uvf.c
+@@ -173,6 +173,45 @@ bool uvf_diag_line(uint8_t i, char *buf, uint8_t len)
+ 		}
+ 		break;
+ 	}
++#if CONFIG_AM_RX
++	case 13: {	// the AM envelope: RSSI reads a second, and how many of them changed the value
++		uint32_t n, c;
++		uvf_am_diag(&n, &c);
++		put(&o, uvf_am_active() ? "AM rssi " : "AM off ");
++		put_u(&o, n);
++		put(&o, "/s chg ");
++		put_u(&o, c);
++		put(&o, "/s");
++		break;
++	}
++	case 14:
++		put(&o, "AM refused ");
++		put_u(&o, uvf_am_refused());
++		break;
++#if CONFIG_DEBUGLINK
++	case 15:
++	case 16:
++	case 17: {	// the survey's three registers that follow the RSSI byte best: register, correlation x 100, changes
++		uint8_t reg;
++		uint16_t chg;
++		int8_t corr;
++		if (uvf_am_surveying()) {
++			put(&o, "AM survey...");
++			break;
++		}
++		if (!uvf_am_survey_rank((unsigned)(i - 15), &reg, &chg, &corr)) {
++			return false;
++		}
++		put(&o, "R");
++		put_x(&o, reg, 2);
++		put(&o, corr < 0 ? " r-" : " r+");
++		put_u(&o, (uint32_t)(corr < 0 ? -corr : corr));
++		put(&o, " c");
++		put_u(&o, chg);
++		break;
++	}
++#endif
++#endif
+ 	default:
+ 		return false;
+ 	}
+diff --git a/boards/uv380_family/radio_uvf.c b/boards/uv380_family/radio_uvf.c
+index 969e2d3..579b5cd 100644
+--- a/boards/uv380_family/radio_uvf.c
++++ b/boards/uv380_family/radio_uvf.c
+@@ -29,6 +29,10 @@
+ #include "FreeRTOS.h"
+ #include "task.h"
+ #include "semphr.h"
++#if CONFIG_AM_RX
++#include "settings/settings.h"
++#include "radio/radio_am.h"
++#endif
+ 
+ // Measured TX carrier correction for the sequence above, per bandwidth (Hz, added to the TX frequency)
+ #define UVF_TX_OFFSET_HZ_12K5	0
+@@ -743,7 +747,11 @@ static void speaker_apply(void)
+ 		xSemaphoreTake(speaker_lock, portMAX_DELAY);
+ 	}
+ 	bool pcm = pcm_wanted;
++#if CONFIG_AM_RX
++	bool fm = audio_wanted && !pcm && !uvf_am_active();	// RSSI AM: the PCM stream carries the sound
++#else
+ 	bool fm = audio_wanted && !pcm;
++#endif
+ 	bool on = (fm || pcm) && !volume_zero;
+ #if CONFIG_AIR && HRC6000_AIR_PROMPT_PCM
+ 	bool draining = stm32_hrc_air_prompt_route(on && pcm, !fm && !volume_zero);
+@@ -771,6 +779,9 @@ static void speaker_apply(void)
+ static void audio(bool on)
+ {
+ 	audio_wanted = on;
++#if CONFIG_AM_RX
++	uvf_am_gate(on);	// RSSI AM opens its PCM with the squelch (the audio callback routes the speaker)
++#endif
+ 	speaker_apply();
+ }
+ 
+@@ -957,6 +968,13 @@ static bool rx_set(uint32_t hz, radio_bw_t bw, const subtone_t *rx_tone, bool ke
+ 	if (find_band(hz) == NULL) {
+ 		return false;
+ 	}
++#if CONFIG_AM_RX
++	bool was_am = uvf_am_active();
++	uvf_am_stop();	// every tune leaves AM; rx_am() enters it again after this
++	if (was_am) {
++		speaker_apply();	// the FM feed-through is back
++	}
++#endif
+ 	bool uhf = hz >= UHF_MIN_HZ;
+ 	bool same = r.rx_valid && hz == r.rx_hz && bw == r.rx_bw;
+ 	if (r.mode == RADIO_MODE_DMR) {
+@@ -1014,6 +1032,61 @@ static bool rx(uint32_t hz, radio_bw_t bw, const subtone_t *rx_tone)
+ 	return rx_set(hz, bw, rx_tone, false);
+ }
+ 
++#if CONFIG_AM_RX
++// One raw read of 0x1B for the AM envelope task (am_uvf.c): the signal strength in the high byte, page 0 assumed (the
++// driver stays on it; the modem ISRs rely on that too), straight on the bus so the driver's cache is left alone. False
++// while I2C3 belongs to a transmission, the AFSK tone switching or a DMR burst
++bool uvf_rf_read_reg(uint8_t reg, uint16_t *val)
++{
++	if (r.tx_on || r.afsk || r.rf_page != 0 || stm32_hrc_dmr_tx_active()) {
++		return false;
++	}
++	uint8_t b[2];
++	if (!i2c_xfer(reg, b, false)) {
++		return false;
++	}
++	*val = (uint16_t)((b[0] << 8) | b[1]);
++	return true;
++}
++
++bool uvf_rf_read_signal(uint8_t *rssi, uint8_t *noise)
++{
++	uint16_t v;
++	if (!uvf_rf_read_reg(0x1B, &v)) {
++		return false;
++	}
++	*rssi = (uint8_t)(v >> 8);
++	*noise = (uint8_t)v;
++	return true;
++}
++
++// Air band AM (hal_radio.h rx_am). The AT1846S stays an FM receiver: "AM via FM leak" (Settings) leaves its audio as
++// it is, the default takes the carrier's envelope from the RSSI (am_uvf.c) and plays it as PCM. Receive only
++static bool rx_am(uint32_t hz, radio_bw_t bw)
++{
++	if (r.mode != RADIO_MODE_FM) {
++		return false;
++	}
++	bool leak = (settings_cp_flags() & SETTINGS_CP_AM_FM) != 0;
++	// The envelope detector wants a narrow filter: voice AM is within +-3 kHz, and every kilohertz more is noise
++	if (!rx_set(hz, leak ? bw : RADIO_BW_12K5, NULL, false)) {
++		return false;
++	}
++	if (!leak && !uvf_am_start(audio_wanted)) {
++		// no PCM stream: the leak is still better than silence
++		count(false);
++	}
++	speaker_apply();
++	return true;
++}
++
++// Manual VFO AM on VHF above the air band (the air band itself is AM by its frequency)
++static bool rx_am_vfo_ok(uint32_t hz)
++{
++	return hz >= RADIO_AM_HI_HZ && hz < 174000000u;
++}
++#endif
++
+ // Enter FM TX (hardware-dm1701.md 6): RX supplies off, HR_C6000 FM TX, AT1846S tuned with the receiver off and
+ // switched straight to TX, APC drive, then PA enable 1, band select, PA enable 2
+ static bool tx(uint32_t hz, radio_bw_t bw, uint8_t power, const subtone_t *tx_tone)
+@@ -1353,6 +1426,11 @@ const hal_radio_t uvf_radio = {
+ 	.init = init,
+ 	.set_mode = set_mode,
+ 	.rx = rx,
++#if CONFIG_AM_RX
++	.rx_am = rx_am,
++	.rx_am_vfo_ok = rx_am_vfo_ok,
++	.am_streaming = uvf_am_active,
++#endif
+ 	.tx = tx,
+ 	.tx_off = tx_off,
+ 	.dmr_tx_end = stm32_hrc_dmr_tx_end,
+diff --git a/boards/uv380_family/tests/am_stub.c b/boards/uv380_family/tests/am_stub.c
+new file mode 100644
+index 0000000..ffa9167
+--- /dev/null
++++ b/boards/uv380_family/tests/am_stub.c
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The host test builds radio_uvf.c without the AM sampling task and its audio stream (am_uvf.c): AM stays off here
++#include "../uvf.h"
++#include "config.h"
++
++#if CONFIG_AM_RX
++bool uvf_am_start(bool open)
++{
++	(void)open;
++	return false;
++}
++
++void uvf_am_stop(void)
++{
++}
++
++bool uvf_am_active(void)
++{
++	return false;
++}
++
++void uvf_am_gate(bool open)
++{
++	(void)open;
++}
++
++void uvf_am_diag(uint32_t *readings, uint32_t *changed)
++{
++	*readings = 0;
++	*changed = 0;
++}
++
++uint32_t uvf_am_refused(void)
++{
++	return 0;
++}
++
++#if CONFIG_DEBUGLINK
++bool uvf_am_surveying(void)
++{
++	return false;
++}
++
++bool uvf_am_survey_rank(unsigned rank, uint8_t *reg, uint16_t *chg, int8_t *corr)
++{
++	(void)rank;
++	(void)reg;
++	(void)chg;
++	(void)corr;
++	return false;
++}
++#endif
++#endif
+diff --git a/boards/uv380_family/tests/host.mk b/boards/uv380_family/tests/host.mk
+index d465df5..5542cda 100644
+--- a/boards/uv380_family/tests/host.mk
++++ b/boards/uv380_family/tests/host.mk
+@@ -30,8 +30,9 @@ run-boards:: calibrationTest calibrationTestMduv380 backlightTest backlightTest1
+ # Actual RF driver, pin map and chip register sequences behind a simulated bus and PA.
+ UVF_TOOLS_SRC := $(HERE)radioToolsTest.c $(ROOT)/drivers/rf/at1846s/at1846s.c \
+ 	$(ROOT)/drivers/rf/subaudio/subaudio.c $(ROOT)/drivers/modem/hrc6000/hrc6000.c \
+-	$(ROOT)/drivers/modem/hrc_common/hrc.c $(ROOT)/drivers/modem/hrc_common/hrc6000_dmr.c $(CORE)/radio/pa_keyup.c
+-UVF_TOOLS_DEPS := $(HERE)../radio_uvf.c $(HERE)../uvf.h $(HERE)../pins.h $(wildcard $(HERE)stub/*.h)
++	$(ROOT)/drivers/modem/hrc_common/hrc.c $(ROOT)/drivers/modem/hrc_common/hrc6000_dmr.c $(CORE)/radio/pa_keyup.c \
++	$(HERE)am_stub.c
++UVF_TOOLS_DEPS := $(HERE)../radio_uvf.c $(HERE)am_stub.c $(HERE)../uvf.h $(HERE)../pins.h $(wildcard $(HERE)stub/*.h)
+ UVF_TOOLS_FLAGS := -I$(HERE)stub -I$(ROOT)/hal -I$(ROOT)/platform/stm32f4 -Wshadow \
+ 	-ffunction-sections -fdata-sections -Wl,--gc-sections \
+ 	-DCONFIG_DMR=1 -DCONFIG_AIR=0 -DCONFIG_DTMF=0 -DCONFIG_NET_USRP=0 \
+diff --git a/boards/uv380_family/uvf.h b/boards/uv380_family/uvf.h
+index 9116538..9fc6517 100644
+--- a/boards/uv380_family/uvf.h
++++ b/boards/uv380_family/uvf.h
+@@ -128,6 +128,26 @@ typedef struct {
+ 	uint32_t bus_clears;	// the AT1846S bus was held and clocked free
+ } uvf_radio_diag_t;
+ void uvf_radio_diag(uvf_radio_diag_t *d);
++
++#if CONFIG_AM_RX
++// Air band AM in software (am_uvf.c; docs/spec/airband-and-broadcast.md). Radio task: start / stop, the squelch gate;
++// uvf_rf_read_signal (radio_uvf.c) is the raw RSSI read the sampling task makes
++bool uvf_am_start(bool open);
++void uvf_am_stop(void);
++bool uvf_am_active(void);
++void uvf_am_gate(bool open);
++void uvf_am_diag(uint32_t *readings, uint32_t *changed);
++bool uvf_rf_read_signal(uint8_t *rssi, uint8_t *noise);
++bool uvf_rf_read_reg(uint8_t reg, uint16_t *val);
++uint32_t uvf_am_refused(void);	// readings the bus or a transmission refused
++#if CONFIG_DEBUGLINK
++// The debug image's survey: for the first 8 seconds of an RSSI AM tune it reads every AT1846S page 0 register in turn,
++// each back to back with 0x1B, and correlates it with the RSSI byte: a register on a finer scale of the same power
++// would be the better envelope
++bool uvf_am_surveying(void);
++bool uvf_am_survey_rank(unsigned rank, uint8_t *reg, uint16_t *chg, int8_t *corr);
++#endif
++#endif
+ uint8_t uvf_display_panel_type(void);
+ // How the clock started (system_uvf.c): the HSE as an external clock, as a crystal, or neither (HSI)
+ enum { UVF_HSE_NONE, UVF_HSE_BYPASS, UVF_HSE_CRYSTAL };
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 0d8ac6b..32f3fae 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -305,6 +305,9 @@ static inline bool voice_streaming(void)
+ #if CONFIG_M17
+ 	on = on || m17VoiceStreaming();
+ #endif
++#if CONFIG_AM_RX
++	on = on || (board.radio != NULL && board.radio->am_streaming != NULL && board.radio->am_streaming());
++#endif
+ #if CONFIG_DSTAR
+ 	on = on || radio_dstar_streaming();
+ #endif
+diff --git a/core/settings/settings.c b/core/settings/settings.c
+index 4e6f8ec..9b305df 100644
+--- a/core/settings/settings.c
++++ b/core/settings/settings.c
+@@ -284,6 +284,15 @@ void settings_read(settings_t *out)
+ 	storage_quick_unlock();
+ }
+ 
++uint8_t settings_cp_flags(void)
++{
++	storage_quick_lock();
++	ensure();
++	uint8_t v = live.cp_flags;
++	storage_quick_unlock();
++	return v;
++}
++
+ settings_t *settings_begin(void)
+ {
+ 	storage_quick_lock();
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index 5f15783..3f38468 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -296,6 +296,7 @@ typedef struct {
+ #define SETTINGS_CP_ACCEPTED		0x01u
+ #define SETTINGS_CP_RX_EXT		0x02u	// receive past the band table is on
+ #define SETTINGS_CP_RX_EXT_SET		0x04u	// the boot default was applied or the owner changed the setting
++#define SETTINGS_CP_AM_FM		0x08u	// air band AM by the FM discriminator's leak (0 = the RSSI envelope, the default)
+ #define SETTINGS_T3_STUN		0x80u	// t3_stun: a stun is kept (bits 0-6 say on which system)
+ #define SETTINGS_T3_KILLED		0x01u	// t3_kill: killed
+ 
+@@ -533,6 +534,8 @@ settings_load_t settings_init(void);
+ 
+ // A consistent copy
+ void settings_read(settings_t *out);
++// settings_t.cp_flags alone (SETTINGS_CP_*): cheap enough for a board to ask at every tune
++uint8_t settings_cp_flags(void);
+ // Change: begin returns the live copy (under a short lock), end releases it and notes the time if anything changed
+ settings_t *settings_begin(void);
+ void settings_end(uint32_t now_ms);
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index fdfbf2a..f3d6d0f 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4982,6 +4982,11 @@ msgctxt "SET_ROW_CRASH_LOG"
+ msgid "Crash log"
+ msgstr "Log de fallos"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AM_FM_LEAK"
++msgid "AM via FM leak"
++msgstr "AM por fuga FM"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_ROW_P25_TX_OFFSET"
+ msgid "P25 TX offset"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 717cbfe..17c9d36 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4982,6 +4982,11 @@ msgctxt "SET_ROW_CRASH_LOG"
+ msgid "Crash log"
+ msgstr "Journal plantages"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AM_FM_LEAK"
++msgid "AM via FM leak"
++msgstr "AM par fuite FM"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_ROW_P25_TX_OFFSET"
+ msgid "P25 TX offset"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index e4fc8ce..19845c0 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4982,6 +4982,11 @@ msgctxt "SET_ROW_CRASH_LOG"
+ msgid "Crash log"
+ msgstr "Log crash"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AM_FM_LEAK"
++msgid "AM via FM leak"
++msgstr "AM da perdita FM"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_ROW_P25_TX_OFFSET"
+ msgid "P25 TX offset"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 90a1dc8..2c9a83f 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4984,6 +4984,11 @@ msgctxt "SET_ROW_CRASH_LOG"
+ msgid "Crash log"
+ msgstr "崩溃日志"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AM_FM_LEAK"
++msgid "AM via FM leak"
++msgstr "AM 用 FM 接收"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_ROW_P25_TX_OFFSET"
+ msgid "P25 TX offset"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 3f9d1ad..62c0136 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9174,6 +9174,10 @@ static const set_item_t s_advanced[] = {
+ #if CONFIG_RX_EXT
+ 	TOGGLE(TRN(SET_LABEL_RX_PAST_BANDS, "RX past bands"), "extended out of band receive range", UI_SET_RX_EXT),
+ #endif
++#if CONFIG_AM_RX
++	// Off: the RSSI envelope detector. On: the FM discriminator's leak (no processing, narrower sound)
++	TOGGLE(TRN(SET_LABEL_AM_FM_LEAK, "AM via FM leak"), "air band AM receive method rssi envelope detector", UI_SET_AM_FM),
++#endif
+ #if CONFIG_P25
+ 	NUMBER(TRN(SET_ROW_P25_TX_OFFSET, "P25 TX offset"), "P25 transmit frequency calibration", UI_SET_P25_TX_OFFSET,
+ 	       -1000, 1000, 50, " Hz"),
+@@ -9259,6 +9263,10 @@ static bool set_hidden(const set_item_t *s)
+ #if CONFIG_RX_EXT
+ 	if (s->type != ST_ACTION && s->id == UI_SET_RX_EXT)
+ 		return board.rx_ext_count == 0;	// a board with no measured range past its bands
++#endif
++#if CONFIG_AM_RX
++	if (s->type != ST_ACTION && s->id == UI_SET_AM_FM)
++		return !radio_am_capable();	// only a radio that receives air band AM
+ #endif
+ 	if (s->type != ST_ACTION && s->id == UI_SET_REF_TRIM)
+ 		return !(feats() & UI_FEAT_REF_TRIM);	// only a radio whose board has the trim
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index f767b8f..d3d3fdf 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -514,6 +514,7 @@ typedef enum {
+ 	UI_SET_DSTAR_TX_EQ,
+ 	UI_SET_POS_YSF_CALLS,
+ 	UI_SET_MASTER_POWER,	// power for channels set to "Default" (Settings > Talk & listen); SETTINGS_UNSET8 = board's
++	UI_SET_AM_FM,		// air band AM method: 0 = RSSI envelope, 1 = FM leak (settings_t.cp_flags, CONFIG_AM_RX)
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index bc6eb26..258a843 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -222,6 +222,8 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 		settings_read(&st);
+ 		return (st.cp_flags & SETTINGS_CP_RX_EXT) != 0;
+ #endif
++	case UI_SET_AM_FM:
++		return (settings_cp_flags() & SETTINGS_CP_AM_FM) != 0;
+ 	case UI_SET_HOTSPOT_AUTO:
+ 		settings_read(&st);
+ 		return st.hotspot_allowed != 0;
+@@ -766,6 +768,12 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 		settings_end(hal_millis());
+ 		radio_req_reload();
+ 		return true;
++	case UI_SET_AM_FM:	// the board reads it at its next tune (rx_am): retune now
++		st = settings_begin();
++		st->cp_flags = (uint8_t)((st->cp_flags & ~SETTINGS_CP_AM_FM) | (value != 0 ? SETTINGS_CP_AM_FM : 0));
++		settings_end(hal_millis());
++		radio_req_reload();
++		return true;
+ #if CONFIG_RX_EXT
+ 	case UI_SET_RX_EXT:
+ 		st = settings_begin();
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+index 2353af8..b783281 100644
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -86,6 +86,9 @@ typedef struct {
+ 	bool (*rx_am)(uint32_t hz, radio_bw_t bw);
+ 	// Optional: manual VFO AM eligibility on this RF revision and frequency. Queried by the UI and radio tasks.
+ 	bool (*rx_am_vfo_ok)(uint32_t hz);
++	// Optional: the board's AM audio owns the PCM stream now (its audio callback mixes the beeps in, like a voice
++	// stream does). NULL = never
++	bool (*am_streaming)(void);
+ 	// Optional: the microphone gain of FM and DMR transmissions, db relative to the board's own levels (the Mic gain
+ 	// setting, -10..+10; core/radio/mic_gain.h). The board only stores it and applies it at the next transmission
+ 	// start, so any task may call it. NULL = no gain in the board's audio path: DMR then scales the samples before the
