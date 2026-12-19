@@ -1,5 +1,5 @@
 diff --git a/boards/mduv380/config.mk b/boards/mduv380/config.mk
-index eb8faed..7f3e39e 100644
+index 2af919f..a8b88aa 100644
 --- a/boards/mduv380/config.mk
 +++ b/boards/mduv380/config.mk
 @@ -13,6 +13,9 @@ CONFIG_DISPLAY_INSET_LEFT ?= 2
@@ -13,7 +13,7 @@ index eb8faed..7f3e39e 100644
  BOARD_MONITOR_CW := y
  CONFIG_MONITOR_SCAN ?= $(if $(and $(filter y,$(CONFIG_FM)),$(filter y,$(CONFIG_VFO))),y,n)
 diff --git a/core/radio/digital_rx_trim.c b/core/radio/digital_rx_trim.c
-index 99b3ba7..02865f2 100644
+index 99b3ba7..ffb3d97 100644
 --- a/core/radio/digital_rx_trim.c
 +++ b/core/radio/digital_rx_trim.c
 @@ -5,6 +5,7 @@
@@ -24,17 +24,17 @@ index 99b3ba7..02865f2 100644
  #include "hal_audio.h"
  
  // Auto: a gain that follows the voice, on the decoded 20 ms blocks (a peak and a mean per block), so it needs nothing
-@@ -26,6 +27,9 @@
+@@ -25,7 +26,8 @@
+ #define AGC_UP_SHIFT		4	// the gain closes 1/16 of the way to its target per block (about 0.3 s) when it rises
  #define AGC_RESET_BLOCKS	50u	// a second of pauses: the next voice is another talker and starts at unity
  
- static uint8_t level;
-+static uint8_t smart_on;	// RX Smart Gain
-+static uint8_t quiet_level;	// Quiet 0-3
+-static uint8_t level;
++static uint8_t packed;	// the stored byte: the step, Smart Gain and Quiet, written and read as one so no mixed set is ever seen
 +static uint32_t (*clock_ms)(void);
  
  typedef struct {
  	uint16_t env;		// the voice's level (the peak, or the mean in Auto level): up fast, down slowly, learned from blocks above the gate only
-@@ -36,14 +40,23 @@ typedef struct {
+@@ -36,14 +38,22 @@ typedef struct {
  
  static agc_t agc = { 0, AGC_UNITY, 0, 0 };
  
@@ -42,9 +42,7 @@ index 99b3ba7..02865f2 100644
 +void digital_rx_trim_set(uint8_t stored)
  {
 -	__atomic_store_n(&level, digital_rx_trim_step(step), __ATOMIC_RELAXED);
-+	__atomic_store_n(&level, digital_rx_trim_step(stored), __ATOMIC_RELAXED);
-+	__atomic_store_n(&smart_on, digital_rx_trim_smart(stored), __ATOMIC_RELAXED);
-+	__atomic_store_n(&quiet_level, digital_rx_trim_quiet(stored), __ATOMIC_RELAXED);
++	__atomic_store_n(&packed, stored, __ATOMIC_RELAXED);
 +}
 +
 +void digital_rx_trim_clock(uint32_t (*now_ms)(void))
@@ -54,13 +52,15 @@ index 99b3ba7..02865f2 100644
  
  uint16_t digital_rx_trim_auto_gain(void)
  {
- 	uint8_t step = __atomic_load_n(&level, __ATOMIC_RELAXED);
-+	if (__atomic_load_n(&smart_on, __ATOMIC_RELAXED))
+-	uint8_t step = __atomic_load_n(&level, __ATOMIC_RELAXED);
++	uint8_t stored = __atomic_load_n(&packed, __ATOMIC_RELAXED);
++	uint8_t step = digital_rx_trim_step(stored);
++	if (digital_rx_trim_smart(stored))
 +		return agc.gain;
  	return step == DIGITAL_RX_AUTO_STEP || step == DIGITAL_RX_AUTO_LEVEL_STEP ? agc.gain : (uint16_t)AGC_UNITY;
  }
  
-@@ -132,14 +145,9 @@ static void agc_block(int16_t *speaker, bool both)
+@@ -132,14 +142,9 @@ static void agc_block(int16_t *speaker, bool both)
  	}
  }
  
@@ -77,7 +77,7 @@ index 99b3ba7..02865f2 100644
  	if (step == 0)
  		return;
  	if (step == DIGITAL_RX_AUTO_STEP || step == DIGITAL_RX_AUTO_LEVEL_STEP) {
-@@ -164,4 +172,219 @@ void digital_rx_trim_apply(int16_t *speaker)
+@@ -164,4 +169,227 @@ void digital_rx_trim_apply(int16_t *speaker)
  		speaker[i] = (int16_t)(sample < 0 ? -scaled : scaled);
  	}
  }
@@ -111,6 +111,11 @@ index 99b3ba7..02865f2 100644
 +	uint32_t last_ms;
 +	bool have_ms;
 +} smart = { AGC_UNITY, 0, 0, false };
++
++uint16_t digital_rx_trim_noise_floor(void)
++{
++	return smart.nf_q4;
++}
 +
 +static void smart_reset(void)
 +{
@@ -197,12 +202,17 @@ index 99b3ba7..02865f2 100644
 +	uint32_t from = agc.gain, to = from;
 +	if (!speech) {
 +		// A pause, or nothing but the background: the gain is held; a long one ends the turn
-+		if (agc.quiet < AGC_RESET_BLOCKS)
++		bool reached = false;
++		if (agc.quiet < AGC_RESET_BLOCKS) {
 +			agc.quiet++;
++			reached = agc.quiet == AGC_RESET_BLOCKS;
++		}
 +		if (agc.quiet == AGC_RESET_BLOCKS) {
 +			agc.env = 0;
 +			to = AGC_UNITY;
 +		}
++		if (reached)
++			smart.nf_q4 = 0;	// once, as the second of pauses is reached, as a new talker does: the background is learned afresh
 +	} else {
 +		agc.quiet = 0;
 +		if (agc.env == 0 || mean > agc.env) {
@@ -241,17 +251,14 @@ index 99b3ba7..02865f2 100644
 +	agc.gain = (uint16_t)to;
 +
 +	if (from != AGC_UNITY || to != AGC_UNITY) {
-+		// A rising gain ramps across the block; a falling one over its first SMART_FALL_RAMP samples
-+		int32_t g = (int32_t)from << 8;
-+		int32_t step;
++		// A rising gain ramps across the block; a falling one over its first SMART_FALL_RAMP samples. The gain of sample i is
++		// found from the whole difference, so the last sample of the ramp is exactly the target and the next block starts
++		// on it (no left shift of a difference: it may be negative)
++		int32_t diff = (int32_t)to - (int32_t)from;
 +		unsigned ramp = to < from ? SMART_FALL_RAMP : AUDIO_BLOCK_SAMPLES;
-+		step = (((int32_t)to - (int32_t)from) << 8) / (int32_t)ramp;
 +		for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
-+			if (i < ramp)
-+				g += step;
-+			else
-+				g = (int32_t)to << 8;
-+			int32_t v = ((int32_t)speaker[i] * (g >> 8)) / (int32_t)AGC_UNITY;
++			int32_t g = i < ramp ? (int32_t)from + diff * (int32_t)(i + 1u) / (int32_t)ramp : (int32_t)to;
++			int32_t v = ((int32_t)speaker[i] * g) / (int32_t)AGC_UNITY;
 +			speaker[i] = (int16_t)(v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : v);
 +		}
 +	}
@@ -270,19 +277,20 @@ index 99b3ba7..02865f2 100644
 +
 +	if (to == AGC_UNITY && quiet_now == AGC_UNITY)
 +		return;
-+	int32_t g = (int32_t)quiet_now << 8;
-+	int32_t step = (((int32_t)to - (int32_t)quiet_now) << 8) / (int32_t)AUDIO_BLOCK_SAMPLES;
++	int32_t diff = (int32_t)to - (int32_t)quiet_now;
 +	for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
-+		g += step;
-+		speaker[i] = (int16_t)(((int32_t)speaker[i] * (g >> 8)) / (int32_t)AGC_UNITY);
++		// the last sample is exactly the target, so the next block starts on it
++		int32_t g = (int32_t)quiet_now + diff * (int32_t)(i + 1u) / (int32_t)AUDIO_BLOCK_SAMPLES;
++		speaker[i] = (int16_t)(((int32_t)speaker[i] * g) / (int32_t)AGC_UNITY);
 +	}
 +	quiet_now = (uint16_t)to;
 +}
 +
 +void digital_rx_trim_apply(int16_t *speaker)
 +{
-+	uint8_t step = __atomic_load_n(&level, __ATOMIC_RELAXED);
-+	bool smart_mode = __atomic_load_n(&smart_on, __ATOMIC_RELAXED) != 0;
++	uint8_t stored = __atomic_load_n(&packed, __ATOMIC_RELAXED);	// one read: the three settings of one moment
++	uint8_t step = digital_rx_trim_step(stored);
++	bool smart_mode = digital_rx_trim_smart(stored);
 +	uint8_t mode = smart_mode ? SMART_MODE : step;
 +
 +	if (mode != agc.seen) {
@@ -294,14 +302,14 @@ index 99b3ba7..02865f2 100644
 +		smart_block(speaker);
 +	else
 +		level_block(speaker, step);
-+	quiet_block(speaker, __atomic_load_n(&quiet_level, __ATOMIC_RELAXED));
++	quiet_block(speaker, digital_rx_trim_quiet(stored));
 +}
  #endif
 diff --git a/core/radio/digital_rx_trim.h b/core/radio/digital_rx_trim.h
-index 08bf89c..899d1b8 100644
+index 08bf89c..e7fb149 100644
 --- a/core/radio/digital_rx_trim.h
 +++ b/core/radio/digital_rx_trim.h
-@@ -18,10 +18,46 @@
+@@ -18,10 +18,54 @@
  #define DIGITAL_RX_AUTO_VALUE 127
  #define DIGITAL_RX_AUTO_LEVEL_VALUE 126
  
@@ -315,41 +323,49 @@ index 08bf89c..899d1b8 100644
 +#define DIGITAL_RX_QUIET_MAX	3	// Quiet 1 (-20 %), Quiet 2 (-50 %), Quiet 3 (-75 %)
 +
  #if CONFIG_DIGITAL_RX_TRIM
++// The stored byte as it is read: a value with a reserved bit set is unknown, and an unknown value is everything off. The
++// three readers and the three writers below all start from this, so what the menu shows as Off is never an unknown value
++// that a write would turn into a setting
++static inline uint8_t digital_rx_trim_known(uint8_t stored)
++{
++	return (stored & ~DIGITAL_RX_KNOWN_BITS) ? 0 : stored;
++}
++
  static inline uint8_t digital_rx_trim_step(uint8_t stored)
  {
 -	return stored <= DIGITAL_RX_AUTO_LEVEL_STEP ? stored : 0;
-+	return (stored & ~DIGITAL_RX_KNOWN_BITS) ? 0 : (uint8_t)(stored & 7u);
++	return (uint8_t)(digital_rx_trim_known(stored) & 7u);
 +}
 +
 +static inline uint8_t digital_rx_trim_smart(uint8_t stored)
 +{
-+	return !(stored & ~DIGITAL_RX_KNOWN_BITS) && (stored & DIGITAL_RX_SMART_BIT) != 0;
++	return (digital_rx_trim_known(stored) & DIGITAL_RX_SMART_BIT) != 0;
 +}
 +
 +static inline uint8_t digital_rx_trim_quiet(uint8_t stored)
 +{
-+	return (stored & ~DIGITAL_RX_KNOWN_BITS) ? 0 : (uint8_t)((stored >> DIGITAL_RX_QUIET_SHIFT) & DIGITAL_RX_QUIET_MAX);
++	return (uint8_t)((digital_rx_trim_known(stored) >> DIGITAL_RX_QUIET_SHIFT) & DIGITAL_RX_QUIET_MAX);
 +}
 +
-+// The stored byte with one of its three parts replaced, the others kept
++// The stored byte with one of its three parts replaced, the others kept (an unknown byte is first taken as all off)
 +static inline uint8_t digital_rx_trim_with_step(uint8_t stored, uint8_t step)
 +{
-+	return (uint8_t)((stored & ~7u) | (step & 7u));
++	return (uint8_t)((digital_rx_trim_known(stored) & ~7u) | (step & 7u));
 +}
 +
 +static inline uint8_t digital_rx_trim_with_smart(uint8_t stored, uint8_t on)
 +{
-+	return (uint8_t)((stored & ~DIGITAL_RX_SMART_BIT) | (on ? DIGITAL_RX_SMART_BIT : 0u));
++	return (uint8_t)((digital_rx_trim_known(stored) & ~DIGITAL_RX_SMART_BIT) | (on ? DIGITAL_RX_SMART_BIT : 0u));
 +}
 +
 +static inline uint8_t digital_rx_trim_with_quiet(uint8_t stored, uint8_t quiet)
 +{
-+	return (uint8_t)((stored & ~(DIGITAL_RX_QUIET_MAX << DIGITAL_RX_QUIET_SHIFT)) |
++	return (uint8_t)((digital_rx_trim_known(stored) & ~(DIGITAL_RX_QUIET_MAX << DIGITAL_RX_QUIET_SHIFT)) |
 +			 ((quiet & DIGITAL_RX_QUIET_MAX) << DIGITAL_RX_QUIET_SHIFT));
  }
  
  static inline int8_t digital_rx_trim_db(uint8_t stored)
-@@ -34,10 +70,15 @@ static inline int8_t digital_rx_trim_db(uint8_t stored)
+@@ -34,11 +78,18 @@ static inline int8_t digital_rx_trim_db(uint8_t stored)
  	return (int8_t)((step <= DIGITAL_RX_TRIM_MAX ? -(int)step : step - DIGITAL_RX_TRIM_MAX) * DIGITAL_RX_TRIM_DB);
  }
  
@@ -365,10 +381,13 @@ index 08bf89c..899d1b8 100644
 +// The gain an Auto setting or Smart Gain last applied, Q8 (256 = unity); 256 in every other setting. For tests and
 +// diagnostics
  uint16_t digital_rx_trim_auto_gain(void);
++// The background RX Smart Gain has learned, mean |sample| in 1/16 (0 = none yet). For tests and diagnostics
++uint16_t digital_rx_trim_noise_floor(void);
  #else
  static inline void digital_rx_trim_apply(int16_t *speaker)
+ {
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
-index 32f3fae..33d5be0 100644
+index 39e7aba..3769286 100644
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
 @@ -9,6 +9,7 @@
@@ -379,7 +398,7 @@ index 32f3fae..33d5be0 100644
  #include "radio/tones.h"
  #include "settings/settings.h"
  #include "config.h"
-@@ -9326,6 +9327,7 @@ void radio_sm_init(radio_sm_t *sm, uint32_t now_ms)
+@@ -9330,6 +9331,7 @@ void radio_sm_init(radio_sm_t *sm, uint32_t now_ms)
  	settings_t st;
  	settings_read(&st);	// a zone add or delete a power cut interrupted is settled first (radio_core_start)
  #if CONFIG_DIGITAL_RX_TRIM
@@ -388,182 +407,182 @@ index 32f3fae..33d5be0 100644
  #endif
  #if CONFIG_POSITION
 diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
-index 476a596..aa05b8c 100644
+index 364e631..0fbb343 100644
 --- a/core/ui/lang/es.po
 +++ b/core/ui/lang/es.po
-@@ -4522,6 +4522,21 @@ msgctxt "SET_VALUE_PERMIT_TRIPLE"
+@@ -4487,6 +4487,21 @@ msgctxt "SET_VALUE_PERMIT_TRIPLE"
  msgid "Triple beep"
  msgstr "Triple pitido"
  
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_1"
 +msgid "Quiet 1"
-+msgstr ""
++msgstr "Silencio 1"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_2"
 +msgid "Quiet 2"
-+msgstr ""
++msgstr "Silencio 2"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_3"
 +msgid "Quiet 3"
-+msgstr ""
++msgstr "Silencio 3"
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_VALUE_FM_ROGER_CLASSIC"
  msgid "Classic"
-@@ -4622,6 +4637,16 @@ msgctxt "SET_LABEL_DIGITAL_RX_LEVEL"
+@@ -4587,6 +4602,16 @@ msgctxt "SET_LABEL_DIGITAL_RX_LEVEL"
  msgid "Digital RX level"
  msgstr "Nivel RX digital"
  
 +#: core/ui/ui_menus.c
 +msgctxt "SET_LABEL_RX_SMART_GAIN"
 +msgid "RX Smart Gain"
-+msgstr ""
++msgstr "Ganancia RX auto"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_LABEL_RX_QUIET"
 +msgid "RX Quiet"
-+msgstr ""
++msgstr "RX silencioso"
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_VALUE_SCAN_AMBER"
  msgid "Scan amber"
 diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
-index ab98eb7..7fd41e7 100644
+index f67a1d6..5d4c6d6 100644
 --- a/core/ui/lang/fr.po
 +++ b/core/ui/lang/fr.po
-@@ -4522,6 +4522,21 @@ msgctxt "SET_VALUE_PERMIT_TRIPLE"
+@@ -4487,6 +4487,21 @@ msgctxt "SET_VALUE_PERMIT_TRIPLE"
  msgid "Triple beep"
  msgstr "Triple bip"
  
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_1"
 +msgid "Quiet 1"
-+msgstr ""
++msgstr "Silence 1"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_2"
 +msgid "Quiet 2"
-+msgstr ""
++msgstr "Silence 2"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_3"
 +msgid "Quiet 3"
-+msgstr ""
++msgstr "Silence 3"
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_VALUE_FM_ROGER_CLASSIC"
  msgid "Classic"
-@@ -4622,6 +4637,16 @@ msgctxt "SET_LABEL_DIGITAL_RX_LEVEL"
+@@ -4587,6 +4602,16 @@ msgctxt "SET_LABEL_DIGITAL_RX_LEVEL"
  msgid "Digital RX level"
  msgstr "Niveau RX numérique"
  
 +#: core/ui/ui_menus.c
 +msgctxt "SET_LABEL_RX_SMART_GAIN"
 +msgid "RX Smart Gain"
-+msgstr ""
++msgstr "Gain RX auto"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_LABEL_RX_QUIET"
 +msgid "RX Quiet"
-+msgstr ""
++msgstr "RX silencieux"
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_VALUE_SCAN_AMBER"
  msgid "Scan amber"
 diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
-index 69746ba..c60abc3 100644
+index e42a66e..411e06e 100644
 --- a/core/ui/lang/it.po
 +++ b/core/ui/lang/it.po
-@@ -4522,6 +4522,21 @@ msgctxt "SET_VALUE_PERMIT_TRIPLE"
+@@ -4487,6 +4487,21 @@ msgctxt "SET_VALUE_PERMIT_TRIPLE"
  msgid "Triple beep"
  msgstr "Triplo bip"
  
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_1"
 +msgid "Quiet 1"
-+msgstr ""
++msgstr "Silenzio 1"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_2"
 +msgid "Quiet 2"
-+msgstr ""
++msgstr "Silenzio 2"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_3"
 +msgid "Quiet 3"
-+msgstr ""
++msgstr "Silenzio 3"
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_VALUE_FM_ROGER_CLASSIC"
  msgid "Classic"
-@@ -4622,6 +4637,16 @@ msgctxt "SET_LABEL_DIGITAL_RX_LEVEL"
+@@ -4587,6 +4602,16 @@ msgctxt "SET_LABEL_DIGITAL_RX_LEVEL"
  msgid "Digital RX level"
  msgstr "Livello RX digitale"
  
 +#: core/ui/ui_menus.c
 +msgctxt "SET_LABEL_RX_SMART_GAIN"
 +msgid "RX Smart Gain"
-+msgstr ""
++msgstr "Guadagno RX auto"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_LABEL_RX_QUIET"
 +msgid "RX Quiet"
-+msgstr ""
++msgstr "RX silenzioso"
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_VALUE_SCAN_AMBER"
  msgid "Scan amber"
 diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
-index b6de426..e45172f 100644
+index 21cfb2b..bbcc912 100644
 --- a/core/ui/lang/zh.po
 +++ b/core/ui/lang/zh.po
-@@ -4524,6 +4524,21 @@ msgctxt "SET_VALUE_PERMIT_TRIPLE"
+@@ -4489,6 +4489,21 @@ msgctxt "SET_VALUE_PERMIT_TRIPLE"
  msgid "Triple beep"
  msgstr "3 声提示"
  
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_1"
 +msgid "Quiet 1"
-+msgstr ""
++msgstr "降低 1"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_2"
 +msgid "Quiet 2"
-+msgstr ""
++msgstr "降低 2"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_VALUE_RX_QUIET_3"
 +msgid "Quiet 3"
-+msgstr ""
++msgstr "降低 3"
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_VALUE_FM_ROGER_CLASSIC"
  msgid "Classic"
-@@ -4624,6 +4639,16 @@ msgctxt "SET_LABEL_DIGITAL_RX_LEVEL"
+@@ -4589,6 +4604,16 @@ msgctxt "SET_LABEL_DIGITAL_RX_LEVEL"
  msgid "Digital RX level"
  msgstr "数字接收音量"
  
 +#: core/ui/ui_menus.c
 +msgctxt "SET_LABEL_RX_SMART_GAIN"
 +msgid "RX Smart Gain"
-+msgstr ""
++msgstr "接收智能增益"
 +
 +#: core/ui/ui_menus.c
 +msgctxt "SET_LABEL_RX_QUIET"
 +msgid "RX Quiet"
-+msgstr ""
++msgstr "接收降低"
 +
  #: core/ui/ui_menus.c
  msgctxt "SET_VALUE_SCAN_AMBER"
  msgid "Scan amber"
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 04ac2d4..eb07db6 100644
+index d184f89..bd04016 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -8881,6 +8881,11 @@ static const tr_id_t n_digital_rx_level[] = {
+@@ -8873,6 +8873,11 @@ static const tr_id_t n_digital_rx_level[] = {
  	TRX(DIGITAL_RX_LEVEL_12_DB, "-12 dB"), TRX(DIGITAL_RX_LEVEL_18_DB, "-18 dB"),
  	TRX(DIGITAL_RX_LEVEL_AUTO, "Auto up"), TRX(DIGITAL_RX_LEVEL_AUTO_LEVEL, "Auto level")
  };
@@ -575,7 +594,7 @@ index 04ac2d4..eb07db6 100644
  #endif
  #if CONFIG_MDC1200
  static const int16_t v_fm_roger[] = { RADIO_FM_ROGER_OFF, RADIO_FM_ROGER_CLASSIC, RADIO_FM_ROGER_MDC };
-@@ -8921,6 +8926,11 @@ static const set_item_t s_sound[] = {
+@@ -8913,6 +8918,11 @@ static const set_item_t s_sound[] = {
  #if CONFIG_DIGITAL_RX_TRIM
  	LIST(TRN(SET_LABEL_DIGITAL_RX_LEVEL, "Digital RX level"), "decoded voice level", UI_SET_DIGITAL_RX_TRIM,
  	     v_digital_rx_level, n_digital_rx_level),
@@ -588,7 +607,7 @@ index 04ac2d4..eb07db6 100644
  };
  static const int16_t v_led_mode[] = { RADIO_LED_NORMAL,
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
-index 17f5dfd..63f9f99 100644
+index f767b8f..43afa00 100644
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
 @@ -502,6 +502,8 @@ typedef enum {
@@ -601,10 +620,10 @@ index 17f5dfd..63f9f99 100644
  	UI_SET_SCAN_DELAY_MS,	// Tools > Zone scan speed: wait after a received call
  	UI_SET_DMR_ROGER,	// local Motorola-style PTT release tone
 diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
-index 08c0828..7af2bff 100644
+index bc6eb26..0ee56e2 100644
 --- a/core/ui/ui_svc_storage.c
 +++ b/core/ui/ui_svc_storage.c
-@@ -266,6 +266,12 @@ int32_t ui_svc_setting_get(uint8_t id)
+@@ -260,6 +260,12 @@ int32_t ui_svc_setting_get(uint8_t id)
  	case UI_SET_DIGITAL_RX_TRIM:
  		settings_read(&st);
  		return digital_rx_trim_db(st.digital_rx_trim);
@@ -617,7 +636,7 @@ index 08c0828..7af2bff 100644
  #endif
  #if CONFIG_P25
  	case UI_SET_P25_TX_OFFSET:
-@@ -743,9 +749,22 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+@@ -737,9 +743,22 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
  				(uint8_t)(value / -DIGITAL_RX_TRIM_DB);
  		}
  		st = settings_begin();
@@ -643,10 +662,10 @@ index 08c0828..7af2bff 100644
  	}
  #endif
 diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
-index 2f9ee65..fe78b1a 100644
+index 2f9ee65..994476c 100644
 --- a/docs/spec/radio-features.md
 +++ b/docs/spec/radio-features.md
-@@ -674,6 +674,31 @@ unity for the next talker. Entering an Auto setting from another level starts at
+@@ -674,6 +674,35 @@ unity for the next talker. Entering an Auto setting from another level starts at
  The thresholds are the `AGC_*` and `AGC2_*` constants of `core/radio/digital_rx_trim.c`. They were chosen on synthetic
  tones and speech-like bursts and need tuning on real calls. `tests/host/digitalRxAgcTest.c` covers them.
  
@@ -659,7 +678,7 @@ index 2f9ee65..fe78b1a 100644
 +
 +| Stage | What it does |
 +|---|---|
-+| New talker | No block for 300 ms (the stream stopped: the call ended) drops the gain to unity and forgets the background, so the next voice does not inherit the last one's gain. A second of pauses inside a call does the same. The clock is `digital_rx_trim_clock`, given by `radio_sm_init`; without one only the pauses count |
++| New talker | No block for 300 ms (the stream stopped: the call ended) drops the gain to unity and forgets the background, so the next voice does not inherit the last one's gain. A second of pauses inside a call does the same, once, as it is reached: the background is then learned afresh from the next quiet block. The clock is `digital_rx_trim_clock`, given by `radio_sm_init`; without one only the pauses count |
 +| Speech | A block is speech when its peak is over −42 dBFS and, once a background is known, its mean is over twice that background plus a small margin. Anything else teaches the level nothing and the gain is held, as in a pause |
 +| Level | As Auto level: the mean of \|sample\| aims at −18 dBFS (4000), −12 dB to +12 dB, a wanted gain within ±2 dB of unity is unity. A louder voice takes the gain down at once; a quieter one brings it up slowly (about 0.3 s) |
 +| Background guard | The background is the mean of blocks that peak under −30 dBFS, falling at once and rising over about 5 s. The gain does not rise where it would lift that background over −35 dBFS (600), so a quiet voice in hiss stays where it is. A boost never takes the block's own peak past the limiter's ceiling |
@@ -668,18 +687,22 @@ index 2f9ee65..fe78b1a 100644
 +
 +*RX Quiet* (Off, Quiet 1, Quiet 2, Quiet 3) is an extra reduction of the output, after every other setting, including
 +Smart Gain: it plays at 80 %, 50 % or 25 % of the amplitude (about −2, −6 and −12 dB, gains 205, 128 and 64 of 256). It
-+is not an automatic gain: it is the same at any level, and a change ramps across one block, so there is no click. Off
-+touches no sample.
++is not an automatic gain: it is the same at any level, and a change ramps across one block, so there is no click: the
++last sample of the ramp is exactly the new gain, and the next block starts on it. Off touches no sample.
 +
-+Both are in `settings_t.digital_rx_trim`, whose byte now reads: bits 0-2 the Digital RX level step, bit 3 Smart Gain,
-+bits 4-5 the Quiet level, bits 6-7 reserved (a value with one set reads as everything off, as an unknown value always
-+did). An older record, all zero in bits 3-7, reads as before. The level list keeps the other two parts when it saves.
++Both are in `settings_t.digital_rx_trim`, whose byte reads: bits 0-2 the Digital RX level step, bit 3 Smart Gain, bits
++4-5 the Quiet level, bits 6-7 reserved. The values 0-7, the only ones an older firmware wrote, mean exactly what they
++meant (a step, Smart Gain and Quiet off); 8-63 are the new format; a value with bit 6 or 7 set is unknown and reads as
++everything off. Each of the three rows keeps the other two parts when it saves, except over an unknown value, which it
++replaces with a known byte that has only the part being written. The module holds the byte as one value, written whole
++by `digital_rx_trim_set` and read once at the start of each block, so a block is always played with one consistent set of
++the three settings, however the menu changes them.
 +
  **Debug link.** RADIO op 30 (`debuglink.md` 3.8) sets a step 0..16, or `0xFF` for "back to the knob". On a `soft` radio
  it stores the step as the UI does (`0xFF` stores the default); on a `knob` radio it sets the override; on a radio with
  `volume.src=none` it answers unavailable. The `features` view shows `volume.src`, `volume.max`, `volume.step` (the
 diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
-index ee68b74..630affd 100644
+index ee68b74..eb454e6 100644
 --- a/docs/spec/settings-store.md
 +++ b/docs/spec/settings-store.md
 @@ -177,7 +177,7 @@ callsign. The own DMR ID is always the codeplug's.
@@ -687,12 +710,12 @@ index ee68b74..630affd 100644
  | Home appearance | Page 1 uses two reserved bytes after `rs_permit_style` for `home_flags` (zone hidden, compact dual watch, and channel number hidden during zone scan) and `home_text_color` (a palette index). An older record keeps the original appearance. |
  | Black/orange theme | `home_flags` bit 3 selects theme 4. The original theme byte keeps its two palette bits and the crash-contact bits above them; theme 4 stores Dark in the original palette bits so older firmware has a valid fallback. `settings_theme()` and `settings_set_theme()` handle both parts. The layout and existing field offsets do not change. |
 -| Digital RX level | Page 1 uses the former `reserved_ui` byte as `digital_rx_trim`, 0 for the original level, 1–3 for attenuation, 4–5 for boost in 6 dB steps, 6 for Auto up (a gain for quiet voices) or 7 for Auto level (a gain that levels every talker). An older record or an unknown value keeps the original level, so a firmware without Auto reads 6 and 7 as 0 dB. |
-+| Digital RX level | Page 1 uses the former `reserved_ui` byte as `digital_rx_trim`, 0 for the original level, 1–3 for attenuation, 4–5 for boost in 6 dB steps, 6 for Auto up (a gain for quiet voices) or 7 for Auto level (a gain that levels every talker). An older record or an unknown value keeps the original level, so a firmware without Auto reads 6 and 7 as 0 dB. The byte also carries RX Smart Gain (bit 3) and the RX Quiet level (bits 4-5, 0-3), `radio-features.md`; bits 6-7 are reserved, and a value with one set reads as everything off. A firmware without them reads a record with either as 0 dB. |
++| Digital RX level | Page 1 uses the former `reserved_ui` byte as `digital_rx_trim`, 0 for the original level, 1–3 for attenuation, 4–5 for boost in 6 dB steps, 6 for Auto up (a gain for quiet voices) or 7 for Auto level (a gain that levels every talker). An older record or an unknown value keeps the original level, so a firmware without Auto reads 6 and 7 as 0 dB. The byte also carries RX Smart Gain (bit 3) and the RX Quiet level (bits 4-5, 0-3), `radio-features.md`. The values 0-7 are as they always were; 8-63 are this format; bits 6-7 are reserved, and a value with one set is unknown: it reads as everything off, and a write over it starts from all off. A firmware without Smart Gain and Quiet reads any value over 7 as 0 dB. |
  | talk permit style | The appended `rs_permit_style` byte lets the owner pick a chirp or three beeps across modes. Zero keeps each mode's original behavior. The existing flags still store talk-permit enable and FM roger beep. |
  | visual style | Page 1: `classic_style` uses the first byte reserved after the VFO digital settings. Zero uses the build's default style. One uses RadioFoundry styling and boot artwork. Two uses the centered Home layout with RadioFoundry boot artwork. The appended byte `home_name_first` is 1 for a larger channel name on Pink Home, 0 for the default frequency emphasis. Older records read 0. |
  
 diff --git a/tests/host/digitalRxAgcTest.c b/tests/host/digitalRxAgcTest.c
-index d0912ee..b6fa1cb 100644
+index d0912ee..4d089b1 100644
 --- a/tests/host/digitalRxAgcTest.c
 +++ b/tests/host/digitalRxAgcTest.c
 @@ -4,7 +4,8 @@
@@ -727,7 +750,7 @@ index d0912ee..b6fa1cb 100644
  	CHECK(digital_rx_trim_db(DIGITAL_RX_AUTO_STEP) == DIGITAL_RX_AUTO_VALUE, "Auto up reads as its list value");
  	CHECK(digital_rx_trim_db(DIGITAL_RX_AUTO_LEVEL_STEP) == DIGITAL_RX_AUTO_LEVEL_VALUE, "Auto level reads as its own");
  	CHECK(DIGITAL_RX_AUTO_VALUE != DIGITAL_RX_AUTO_LEVEL_VALUE && DIGITAL_RX_AUTO_LEVEL_VALUE > DIGITAL_RX_TRIM_DB *
-@@ -435,6 +437,282 @@ static void test_level_full_scale(void)
+@@ -435,6 +437,467 @@ static void test_level_full_scale(void)
  	digital_rx_trim_set(0);
  }
  
@@ -1007,10 +1030,195 @@ index d0912ee..b6fa1cb 100644
 +	digital_rx_trim_set(0);
 +}
 +
++
++// ── Audit follow-up: reserved bits, the old values, exact ramps, the background after a long pause ──
++static void dc_block(int16_t *b, int v)
++{
++	for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++)
++		b[i] = (int16_t)v;
++}
++
++// What the module should play for a DC of v when the gain goes from `from` to `to` over `ramp` samples: the last sample of
++// the ramp is exactly the target and the rest of the block stays on it
++static int ramp_expect(int v, int from, int to, unsigned ramp, unsigned i)
++{
++	int g = i < ramp ? from + (to - from) * (int)(i + 1u) / (int)ramp : to;
++	return v * g / 256;
++}
++
++static void check_ramp(const int16_t *b, int v, int from, int to, unsigned ramp, const char *what)
++{
++	unsigned bad = 0;
++
++	for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++)
++		if (b[i] != ramp_expect(v, from, to, ramp, i))
++			bad++;
++	CHECK(bad == 0, "%s: every sample is on the ramp from %d to %d (%u off)", what, from, to, bad);
++	CHECK(b[ramp - 1u] == v * to / 256 && b[AUDIO_BLOCK_SAMPLES - 1u] == v * to / 256,
++	      "%s: the ramp ends exactly on the target (%d, %d, want %d)", what, b[ramp - 1u], b[AUDIO_BLOCK_SAMPLES - 1u], v * to / 256);
++}
++
++static void test_reserved_bits_in_writers(void)
++{
++	static const uint8_t unknown[] = { 0x40, 0x80, 0xC0, 0x41, 0x48, 0x7F, 0xB0, 0xFF };
++
++	for (unsigned k = 0; k < sizeof unknown; k++) {
++		uint8_t u = unknown[k];
++		CHECK(digital_rx_trim_step(u) == 0 && digital_rx_trim_smart(u) == 0 && digital_rx_trim_quiet(u) == 0,
++		      "0x%02x reads as everything off", u);
++		// a write starts from all off: nothing of the unknown value comes back as a setting
++		CHECK(digital_rx_trim_with_step(u, 3) == 3, "with_step(0x%02x, 3) is just step 3 (0x%02x)", u, digital_rx_trim_with_step(u, 3));
++		CHECK(digital_rx_trim_with_smart(u, 1) == DIGITAL_RX_SMART_BIT, "with_smart(0x%02x, 1) is just Smart Gain (0x%02x)", u,
++		      digital_rx_trim_with_smart(u, 1));
++		CHECK(digital_rx_trim_with_quiet(u, 2) == (2u << DIGITAL_RX_QUIET_SHIFT), "with_quiet(0x%02x, 2) is just Quiet 2 (0x%02x)", u,
++		      digital_rx_trim_with_quiet(u, 2));
++		// what the menu shows as Off is a byte that is not unknown any more once written
++		CHECK(digital_rx_trim_with_step(u, 0) == 0 && digital_rx_trim_with_smart(u, 0) == 0 && digital_rx_trim_with_quiet(u, 0) == 0,
++		      "writing Off over 0x%02x leaves 0, a known value", u);
++		CHECK(((digital_rx_trim_with_step(u, 7) | digital_rx_trim_with_smart(u, 1) | digital_rx_trim_with_quiet(u, 3)) & 0xC0u) == 0,
++		      "no write leaves a reserved bit set");
++	}
++	// a known byte keeps the other two parts
++	for (unsigned st = 0; st <= 7; st++)
++		for (unsigned sm = 0; sm <= 1; sm++)
++			for (unsigned q = 0; q <= 3; q++) {
++				uint8_t w = smart_word(st, sm, q);
++				CHECK(digital_rx_trim_with_step(w, 5) == smart_word(5, sm, q), "step 5 over %02x keeps Smart Gain and Quiet", w);
++				CHECK(digital_rx_trim_with_smart(w, !sm) == smart_word(st, !sm, q), "Smart Gain over %02x keeps step and Quiet", w);
++				CHECK(digital_rx_trim_with_quiet(w, 3 - q) == smart_word(st, sm, 3 - q), "Quiet over %02x keeps step and Smart Gain", w);
++			}
++}
++
++static void test_old_values_unchanged(void)
++{
++	// the values 0-7 mean what they meant before Smart Gain and Quiet existed
++	for (unsigned v = 0; v <= 7; v++) {
++		int expect;
++		if (v == DIGITAL_RX_AUTO_STEP)
++			expect = DIGITAL_RX_AUTO_VALUE;
++		else if (v == DIGITAL_RX_AUTO_LEVEL_STEP)
++			expect = DIGITAL_RX_AUTO_LEVEL_VALUE;
++		else
++			expect = (v <= DIGITAL_RX_TRIM_MAX ? -(int)v : (int)v - DIGITAL_RX_TRIM_MAX) * DIGITAL_RX_TRIM_DB;
++		CHECK(digital_rx_trim_step((uint8_t)v) == v && digital_rx_trim_smart((uint8_t)v) == 0 && digital_rx_trim_quiet((uint8_t)v) == 0,
++		      "the old value %u is that step, with Smart Gain and Quiet off", v);
++		CHECK(digital_rx_trim_db((uint8_t)v) == expect, "the old value %u is %d dB (%d)", v, expect, digital_rx_trim_db((uint8_t)v));
++		CHECK(digital_rx_trim_with_step(0, (uint8_t)v) == v, "and writing it stores the same byte");
++	}
++}
++
++static void test_quiet_ramps_exact(void)
++{
++	int16_t b[AUDIO_BLOCK_SAMPLES];
++
++	// down: Off to Quiet 3 (gain 64)
++	start_word(smart_word(0, 0, 0));
++	dc_block(b, 1000);
++	smart_play(b);
++	digital_rx_trim_set(smart_word(0, 0, 3));
++	dc_block(b, 1000);
++	smart_play(b);
++	check_ramp(b, 1000, 256, 64, AUDIO_BLOCK_SAMPLES, "Quiet down");
++	dc_block(b, 1000);
++	smart_play(b);
++	check_ramp(b, 1000, 64, 64, 1, "the block after it");
++	CHECK(b[0] == 250, "and it starts where the ramp ended, with no jump (%d)", b[0]);
++	// up: Quiet 3 to Quiet 1 (205)
++	digital_rx_trim_set(smart_word(0, 0, 1));
++	dc_block(b, 1000);
++	smart_play(b);
++	check_ramp(b, 1000, 64, 205, AUDIO_BLOCK_SAMPLES, "Quiet up");
++	dc_block(b, 1000);
++	smart_play(b);
++	check_ramp(b, 1000, 205, 205, 1, "the block after that");
++	// and back to Off: the last sample is the input, and the next block is untouched
++	digital_rx_trim_set(smart_word(0, 0, 0));
++	dc_block(b, 1000);
++	smart_play(b);
++	check_ramp(b, 1000, 205, 256, AUDIO_BLOCK_SAMPLES, "Quiet off");
++	dc_block(b, 1000);
++	smart_play(b);
++	CHECK(b[0] == 1000 && b[AUDIO_BLOCK_SAMPLES - 1] == 1000, "Off plays the block as it came");
++	digital_rx_trim_set(0);
++}
++
++static void test_smart_ramps_exact(void)
++{
++	int16_t b[AUDIO_BLOCK_SAMPLES];
++	int from, to, prev_last;
++
++	start_word(smart_word(0, 1, 0));
++	// up: a quiet steady voice, block by block
++	from = digital_rx_trim_auto_gain();
++	prev_last = 0;
++	for (unsigned n = 0; n < 6; n++) {
++		dc_block(b, 3000);
++		smart_play(b);
++		to = digital_rx_trim_auto_gain();
++		CHECK(to > from, "the gain rises (%d to %d)", from, to);
++		check_ramp(b, 3000, from, to, AUDIO_BLOCK_SAMPLES, "Smart Gain up");
++		if (n > 0) {
++			// the block starts one 160th of its own ramp past where the last one ended: a few counts, not a jump
++			int step = ramp_expect(3000, from, to, AUDIO_BLOCK_SAMPLES, 0) - prev_last;
++			CHECK(step >= 0 && step <= 12, "block %u starts on the last sample of the one before (+%d)", n, step);
++		}
++		prev_last = b[AUDIO_BLOCK_SAMPLES - 1];
++		from = to;
++	}
++	// down: a louder voice takes the gain down over the first SMART_FALL_RAMP samples and holds it
++	dc_block(b, 12000);
++	smart_play(b);
++	to = digital_rx_trim_auto_gain();
++	CHECK(to < from, "a louder voice takes the gain down (%d to %d)", from, to);
++	check_ramp(b, 12000, from, to, 4, "Smart Gain down");
++	dc_block(b, 12000);
++	smart_play(b);
++	CHECK(digital_rx_trim_auto_gain() <= to, "and keeps it down (%u)", digital_rx_trim_auto_gain());
++	digital_rx_trim_set(0);
++}
++
++static void test_smart_pause_forgets_the_background(void)
++{
++	int16_t b[AUDIO_BLOCK_SAMPLES];
++
++	start_word(smart_word(0, 1, 0));
++	CHECK(digital_rx_trim_noise_floor() == 0, "nothing is known at the start");
++	for (unsigned n = 0; n < 10; n++) {	// a background of mean about 90, under the speech gate
++		tone(b, 140);
++		smart_play(b);
++	}
++	uint16_t learned = digital_rx_trim_noise_floor();
++	CHECK(learned > 1000 && learned < 1700, "the background is learned (%u in 1/16)", learned);
++	for (unsigned n = 0; n < 20; n++) {
++		tone(b, 3000);
++		smart_play(b);
++	}
++	CHECK(digital_rx_trim_noise_floor() == learned, "a voice teaches the floor nothing (%u)", digital_rx_trim_noise_floor());
++	// a second of pause with a background of about 38, under the gate: it counts as pauses
++	for (unsigned n = 0; n < 49; n++) {
++		tone(b, 60);
++		smart_play(b);
++	}
++	uint16_t before = digital_rx_trim_noise_floor();
++	CHECK(before > 0 && before < learned, "49 pause blocks: the floor has fallen to the quieter background (%u)", before);
++	tone(b, 60);
++	smart_play(b);
++	CHECK(digital_rx_trim_noise_floor() == 0, "the 50th, a second of pauses, forgets it as a new talker would (%u)", digital_rx_trim_noise_floor());
++	CHECK(digital_rx_trim_auto_gain() == 256, "with the gain back at unity (%u)", digital_rx_trim_auto_gain());
++	// the next quiet block teaches it afresh: at once to its own level, not a slow climb from the old one
++	tone(b, 200);
++	int16_t copy[AUDIO_BLOCK_SAMPLES];
++	memcpy(copy, b, sizeof copy);
++	smart_play(b);
++	CHECK(digital_rx_trim_noise_floor() == (uint16_t)(mean_of(copy) * 16), "and it learns the new background at once (%u, mean %d)",
++	      digital_rx_trim_noise_floor(), mean_of(copy));
++	digital_rx_trim_set(0);
++}
++
  int main(void)
  {
  	test_stored_value();
-@@ -454,6 +732,17 @@ int main(void)
+@@ -454,6 +917,22 @@ int main(void)
  	test_level_loud_onset_no_blast();
  	test_level_pauses_and_modes();
  	test_level_full_scale();
@@ -1025,6 +1233,11 @@ index d0912ee..b6fa1cb 100644
 +	test_smart_without_clock();
 +	test_smart_noise_not_lifted();
 +	test_smart_background_is_not_speech();
++	test_reserved_bits_in_writers();
++	test_old_values_unchanged();
++	test_quiet_ramps_exact();
++	test_smart_ramps_exact();
++	test_smart_pause_forgets_the_background();
  	printf("%d checks, %d failures\n", checks, failures);
  	return failures != 0;
  }
