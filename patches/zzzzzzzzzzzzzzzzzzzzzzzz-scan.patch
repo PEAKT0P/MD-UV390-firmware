@@ -1,0 +1,134 @@
+diff --git a/core/radio/monitor_cw.h b/core/radio/monitor_cw.h
+index de68b14..730a1b7 100644
+--- a/core/radio/monitor_cw.h
++++ b/core/radio/monitor_cw.h
+@@ -24,6 +24,7 @@ struct mc_cfg {
+     union {
+         uint32_t list[MC_LIST_MAX];
+         auto_channel_cache_t auto_maps;
++        struct { uint32_t origin, best; int16_t strength; } range;
+     };
+ };
+ typedef uint32_t (*mc_next_allowed)(uint32_t hz, const struct mc_cfg *cfg, void *ctx);
+@@ -51,6 +52,11 @@ static inline enum mc_action mc_advance(struct mc_scan *s, uint32_t now, mc_allo
+         }
+         return mc_stop(s);
+     }
++    if (!s->cfg.auto_digital) {
++        // Resume beyond the original hit even if its lower neighbour won.
++        if (s->hz && s->cfg.range.origin > s->hz) s->hz=s->cfg.range.origin;
++        s->cfg.range.origin=s->cfg.range.best=0;
++    }
+     if (s->next) {
+         uint32_t f=s->next(s->hz,&s->cfg,ctx);
+         return f>=s->cfg.lo && f<=s->cfg.hi && (f-s->cfg.lo)%s->cfg.step==0 && allowed(f,ctx) ?
+@@ -81,6 +87,34 @@ static inline enum mc_action mc_poll(struct mc_scan *s, uint32_t now, struct mc_
+         s->state=MC_LISTEN; s->since=now; return MC_IDLE;
+     }
+     bool fresh=a.valid && a.tune_id==s->tune_id;
++    struct mc_cfg *c=&s->cfg;
++    if (s->state==MC_LISTEN && !c->list_count && !c->auto_digital && c->hi>c->lo &&
++        (c->range.origin || (fresh && a.rssi>=c->threshold))) {
++        // Compare one settled sample per neighbour. Keep the original on ties.
++        if (!c->range.origin) {
++            c->range.origin=c->range.best=s->hz;
++            c->range.strength=a.rssi;
++            if (s->hz-c->lo>=c->step && allowed(s->hz-c->step,ctx))
++                return mc_tune(s,s->hz-c->step,now);
++        } else if (c->range.best) {
++            if (!fresh && now-s->since<c->dwell) return MC_IDLE;
++            if (fresh && a.rssi>c->range.strength) {
++                c->range.best=s->hz;
++                c->range.strength=a.rssi;
++            }
++        }
++        uint32_t f=c->range.origin;
++        if (c->range.best && s->hz<=f && c->hi-f>=c->step && allowed(f+c->step,ctx))
++            return mc_tune(s,f+c->step,now);
++        if (c->range.best && c->range.best!=s->hz) {
++            uint32_t winner=c->range.best;
++            c->range.best=0; // settle on the winner without restarting the comparison
++            if (!allowed(winner,ctx)) return mc_stop(s);
++            return mc_tune(s,winner,now);
++        }
++        s->peak=c->range.strength;
++        s->state=MC_VERIFY; s->since=now; return MC_PROBE;
++    }
+     // Explicit single-frequency identification need not catch a burst in the first RSSI sample.
+     bool identify=s->cfg.identify && s->cfg.list_count==1;
+     if (fresh && a.rssi>s->peak && (identify || a.rssi>=s->cfg.threshold)) s->peak=a.rssi;
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index e980d73..fc044ce 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13614,7 +13614,7 @@ static void test_monitor_repeater_voice_without_lc(void)
+ 	start();
+ 	hw.st.rssi_dbm = -55;
+ 	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
+-	run(100);
++	run(180); // settle on the adjacent point and back before injecting DMR
+ 	CHECK(sim.cfg.repeater && sm.view.monitor_scan.state == MC_VERIFY);
+ 
+ 	// A repeater can transmit a full voice superframe without usable link control.
+@@ -13774,7 +13774,7 @@ static void test_monitor_control(void)
+ 	start();
+ 	hw.st.rssi_dbm = -54;
+ 	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
+-	run(100);
++	run(180); // settle on the adjacent point and back before injecting DMR
+ 	burst.payload[10] ^= 1;
+ 	sim_rx(&burst);
+ 	sim_short_lc(sysparms, dmrShortLcCrc8(sysparms) ^ 1u);
+@@ -13801,7 +13801,7 @@ static void test_monitor_control(void)
+ 	// A new C_SYS_Parms alone can identify a site. The prior tune's short LC must not count after Skip.
+ 	hw.st.rssi_dbm = -54;
+ 	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
+-	run(100);
++	run(180); // settle on the adjacent point and back before injecting DMR
+ 	sim_short_lc(sysparms, dmrShortLcCrc8(sysparms));
+ 	run(40);
+ 	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.mode == MC_DMR);
+@@ -13827,8 +13827,33 @@ static void test_monitor_control(void)
+ 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
+ }
+ 
++static void test_monitor_peak(void)
++{
++	const uint32_t center = 434475000;
++	struct mc_cfg cfg = { .lo = 433000000, .hi = 436000000, .step = 25000,
++		.threshold = -105, .filter = MC_ANALOG, .probe_mask = 1u << MC_FM };
++	setup_codeplug();
++	start();
++	hw.st.noise = 20;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	CHECK(sm.monitor_session.scan.cfg.settle == 25 && sm.monitor_session.scan.cfg.dwell == 75);
++	uint32_t first_probe = 0;
++	for (unsigned i = 0; i < 1200 && sm.view.monitor_scan.state != MC_HELD; i++) {
++		uint32_t hz = hw.rx_hz;
++		CHECK(hz >= cfg.lo && hz <= cfg.hi && (hz - cfg.lo) % cfg.step == 0);
++		hw.st.rssi_dbm = hz == center ? -65 : hz == center - cfg.step || hz == center + cfg.step ? -94 : -125;
++		run(10);
++		if (!first_probe && sm.view.monitor_scan.state == MC_VERIFY)
++			first_probe = hw.rx_hz;
++	}
++	printf("Frequency Scan: first probe %u Hz, held %u Hz\n", (unsigned)first_probe, (unsigned)hw.rx_hz);
++	CHECK(first_probe == center && hw.rx_hz == center && sm.view.monitor_scan.state == MC_HELD);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++}
++
+ static void test_monitor_scan(void)
+ {
++	test_monitor_peak();
+ 	setup_codeplug();
+ 	start();
+ 	// Start from a tuned VFO, with split frequency and custom bandwidth.
+@@ -13856,7 +13881,8 @@ static void test_monitor_scan(void)
+ 
+ 	// Emit valid DMR LC on the raster. The fake RF reading is strong but is not enough to tag DMR.
+ 	hw.st.rssi_dbm = -71;
+-	run(90);
++	run(170);
++	CHECK(hw.rx_hz == cfg.lo); // equal RSSI keeps the original raster point
+ 	CHECK(sm.view.monitor_scan.state == MC_VERIFY && sm.view.monitor_scan.mode == MC_UNKNOWN);
+ 	uint8_t lc[9];
+ 	mk_lc(lc, true, 334, 334001);
