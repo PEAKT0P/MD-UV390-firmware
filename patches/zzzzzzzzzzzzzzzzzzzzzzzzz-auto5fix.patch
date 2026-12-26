@@ -1,0 +1,1349 @@
+diff --git a/config/features.mk b/config/features.mk
+index d2309cf..c167308 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -250,7 +250,7 @@ CONFIG_VIBRATE ?= n
+ # the GPS receiver: the board's module driver and its NMEA parsing (drivers/gps, platform/*/gps*, CAP_GPS). Off, the
+ # radio has no GPS: DMR_GPS, LRRP and APRS send the fixed position when one is set (core/position), else none. Off
+ # where the radio has none
+-CONFIG_GPS ?= y
++CONFIG_GPS ?= n
+ # air band AM receive: FM channels and the VFO in 108-137 MHz are received in AM, receive only, on radios whose
+ # receiver does AM (CAP_AM_RX; needs FM; docs/spec/airband-and-broadcast.md). Off where the receiver can't
+@@ -379,7 +379,10 @@ CONFIG_SPECTRUM ?= n
+ 
+ FEATURES := USB_SERIAL_REQUEST FM SUBTONE TONE_SCAN DMR DMR_CRC_DIAG DMR_PRIVACY DMR_TALKER_ALIAS DMR_GPS DMR_SMS DMR_TMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_ROAMING DMR_TRUNK DMR_TRUNK_TX DMR_TRUNK_SUPL DMR_TRUNK_GW VOICE_CAPTURE DMR_REPLAY DMR_IP_GATEWAY ZONE_SHARE DMR_UDP_COMPRESS NET_TCP NET_KISS NET_HTTP NET_HTTP_GZIP NET_WEBCTL NET_RIGCTL NET_APRSIS NET_USRP MDNS TFTP TFTP_IDDB IDDB_COMPACT DMR_CONTROL_STATION SNMP SFR SFR_DUALPATH_RX SFR_CWID TASK_STACKS \
+ 	USB HOSTLINK USB_NETWORK NET_PPP HOTSPOT HOTSPOT_SPLIT DEBUGLINK CPS_OPENFW CPS_FAST VFO VFO_FM VFO_DMR DIAG BACKLIGHT_TEST FONT_XL FONT_AA FONT_BIG LANG_ES LANG_IT LANG_FR LANG_ZH LANG_DEFAULT_ES LANG_DEFAULT_IT LANG_DEFAULT_FR LANG_DEFAULT_ZH UI_COLOR UI_SETTINGS STARTUP_PIN SCAN DUAL_WATCH BEEP DIGITAL_RX_TRIM FM_TX_TONES DTMF \
+-	RX_EXT RX_EXT_ON AIR_AES VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG FAULT_TRACE AM_RX BCAST_FM SPLASH_IMAGE APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY GPS_UTM KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK P25_DES P25_ADP NXDN NXDN_SCRAMBLER YSF M17 DSTAR AIR_RAW UI_KAWAII MDC1200 SPECTRUM
++	RX_EXT RX_EXT_ON AIR_AES VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG FAULT_TRACE AM_RX BCAST_FM SPLASH_IMAGE APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY GPS_UTM KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK P25_DES P25_ADP NXDN NXDN_SCRAMBLER YSF M17 DSTAR AIR_RAW UI_KAWAII MDC1200 SPECTRUM SPEC_CONFIRM
++CONFIG_SPEC_CONFIRM ?= y
++CONFIG_SPEC_OBSERVE ?= y
++FEATURES += SPEC_OBSERVE
+ 
+ # The panel's width in pixels: the display class the board's board.toml names (hardware.gallery = "160x128", the width
+ # first). Empty when it names none, which counts as a narrow panel
+diff --git a/core/config.h b/core/config.h
+index 0165015..7362c77 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -427,6 +427,12 @@
+ #endif
+ // The GPS status screen: the satellites (NMEA GSV / GSA) on a sky plot and signal bars, the fix's quality, the grid
+ // locator (core/position/nmea_sky.c, core/ui/ui_gps.c). Needs GPS
++#ifndef CONFIG_SPEC_OBSERVE
++#define CONFIG_SPEC_OBSERVE 0
++#endif
++#ifndef CONFIG_SPEC_CONFIRM
++#define CONFIG_SPEC_CONFIRM 0
++#endif
+ #ifndef CONFIG_SPECTRUM
+ #define CONFIG_SPECTRUM			0
+ #endif
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index a99f867..07ad903 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -10880,6 +10880,12 @@ static void spec_enter(radio_sm_t *sm, uint32_t now_ms)
+ 	sm->view.state = RS_IDLE;
+ 	outputs(sm);		// the speaker closed: from here the sweep opens it on a signal it plays
+ 	sm->spec_hold = true;
++#if CONFIG_SPEC_CONFIRM
++	// Spectrum always uses FM; an open VFO must not nominate every frequency.
++	uint8_t level = sm->view.squelch ? sm->view.squelch : RADIO_SQUELCH_DEFAULT;
++	uint8_t line = radio_sm_squelch_open_below(level);
++	spectrum_noise_limits(line + (level == 1 ? board.radio->fm_squelch_l1_margin : 0), line + RADIO_SQL_HYST_DB);
++#endif
+ 	spectrum_begin(now_ms);
+ 	changed(sm);
+ }
+diff --git a/core/radio/spec_observe.h b/core/radio/spec_observe.h
+new file mode 100644
+index 0000000..6438904
+--- /dev/null
++++ b/core/radio/spec_observe.h
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Included by spectrum.c. Only the radio task owns the detector.
++#include "radio/tones.h"
++#include "rf/subaudio/subaudio.h"
++#include "usbaudio/audio_mux.h"
++
++// 2*cos(2*pi*Hz/800) in Q14, in tones_ctcss order.
++static const int16_t coeff[] = {
++	28335,28033,27681,27331,26956,26555,26127,25669,25166,24665,
++	24097,23639,23170,22525,21824,21104,20327,19510,18631,17710,
++	16725,15673,14577,13438,12206,10930,10175,9586,8771,8174,
++	7324,6695,5811,5151,4235,3545,2597,1852,875,129,
++	-901,-1672,-2751,-4643,-6569,-7424,-8547,-10565,-12611,-13508
++};
++_Static_assert(sizeof coeff / sizeof *coeff == TONES_CTCSS_COUNT, "tone table");
++static struct {
++	int16_t bins[TONES_CTCSS_COUNT][2];
++	uint32_t energy, words[6], dc_clock;
++	int32_t dc, smooth;
++	uint16_t count, previous, ct, digital, prior, phase;
++	uint8_t repeats, bits, warm, quiet;
++	bool clipped;
++} detector;
++_Static_assert(sizeof detector <= 280, "tone state");
++
++// DCS is LSB first, positive for one. There is no frame sync: enumerate the
++// rotations with a valid marker and parity. Keep both equivalent names.
++static uint16_t names(uint32_t bits)
++{
++	uint16_t labels = 0;
++	for (unsigned k = 0; k < 23; k++) {
++		bits = (bits >> 1) | ((bits & 1u) << 22);
++		bool inverse = (bits & 0xe00u) == 0x600u;
++		uint32_t w = inverse ? bits ^ 0x7fffffu : bits;
++		if ((w & 0xe00u) != 0x800u || subaudio_dcs_word(w & 511u) != w)
++			continue;
++		for (unsigned i = 0; i < TONES_DCS_COUNT; i++) {
++			if (tones_dcs[i] == (w & 511u)) {
++				unsigned shift = inverse ? 8 : 0;
++				if ((labels >> shift) & 255u)
++					return 0;
++				labels |= (i + 1u) << shift;
++			}
++		}
++	}
++	return labels;
++}
++
++static void digital_sample(int x)
++{
++	// Six bit-center hypotheses, at 134.4 / 800 = 21 / 125 symbols per sample.
++	detector.smooth += (x - detector.smooth) / 2;
++	unsigned phase = (detector.phase + 124u) / 125u;
++	detector.phase += 126;
++	for (; phase < 6 && phase * 125u < detector.phase; phase++)
++		detector.words[phase] = (detector.words[phase] >> 1) | ((uint32_t)(detector.smooth > 0) << 22);
++	if (detector.phase < 750)
++		return;
++	detector.phase -= 750;
++	if (++detector.bits < 23)
++		return;
++	detector.bits = 0;
++	uint16_t match = 0;
++	unsigned votes = 0;
++	for (unsigned i = 0; i < 6; i++) {
++		uint16_t code = names(detector.words[i]);
++		if (!code)
++			continue;
++		if (match && code != match) {
++			votes = 0;
++			break;
++		}
++		match = code;
++		votes++;
++	}
++	if (votes < 2)
++		match = 0;
++	if (match != detector.prior)
++		detector.repeats = 0;
++	detector.prior = match;
++	if (detector.repeats < 3)
++		detector.repeats++;
++	detector.digital = detector.repeats == 3 ? match : 0;
++}
++
++static void tone_sample(int x)
++{
++	// A bounded input and saturation keep the resonators in signed 16 bits.
++	x /= 8;
++	x = x > 90 ? 90 : x < -90 ? -90 : x;
++	detector.energy += x * x;
++	uint32_t best = 0, second = 0;
++	uint16_t hz = 0;
++	bool end = ++detector.count == 320;
++	for (unsigned i = 0; i < TONES_CTCSS_COUNT; i++) {
++		int a = detector.bins[i][0], b = detector.bins[i][1];
++		int s = x + ((coeff[i] * a + 8192) >> 14) - b;
++		if (s > 32767 || s < -32768) {
++			detector.clipped = true;
++			s = 0;
++		}
++		detector.bins[i][0] = end ? 0 : s;
++		detector.bins[i][1] = end ? 0 : a;
++		if (end) {
++			uint32_t power = (uint32_t)(s*s) + (uint32_t)(a*a) - (uint32_t)(((coeff[i]*a) >> 14)*s);
++			if (power > best) {
++				second = best;
++				best = power;
++				hz = tones_ctcss[i];
++			} else if (power > second) {
++				second = power;
++			}
++		}
++	}
++	if (end) {
++		if (detector.clipped || detector.energy < 3200 || best < detector.energy * 115u || second > best / 3)
++			hz = 0;
++		detector.ct = detector.previous == hz ? hz : 0;
++		detector.previous = hz;
++		detector.count = detector.energy = 0;
++		detector.clipped = false;
++	}
++}
++
++static void observe(bool on)
++{
++	audio_mux_observe(on);
++	memset(&detector, 0, sizeof detector);
++	st.sub_id = 0;
++}
++
++static void poll_tones(void)
++{
++	int16_t x;
++	int result;
++	while ((result = audio_mux_observation(&x)) > 0) {
++		if (detector.warm < 32) {
++			detector.warm++;
++			continue;
++		}
++		detector.dc += (int)x - (detector.dc >> 6);
++		int ac = (int)x - (detector.dc >> 6);
++		if (ac > -16 && ac < 16) {
++			if (++detector.quiet >= 32) {
++				memset(&detector, 0, sizeof detector);
++				continue;
++			}
++		} else {
++			detector.quiet = 0;
++		}
++		digital_sample(ac);
++		tone_sample(ac);
++	}
++	if (result < 0)
++		memset(&detector, 0, sizeof detector);
++	st.sub_id = detector.ct ? (detector.digital ? 0 : detector.ct) : (uint32_t)detector.digital << 16;
++}
+diff --git a/core/radio/spectrum.c b/core/radio/spectrum.c
+index 3d5820c..130e7e7 100644
+--- a/core/radio/spectrum.c
++++ b/core/radio/spectrum.c
+@@ -20,6 +20,9 @@ static uint8_t lvl[SPEC_POINTS_MAX];
+ static volatile spec_state_t st;
+ static volatile uint32_t hear_req_hz;
+ static uint32_t hearing_hz;
++#if CONFIG_SPEC_OBSERVE
++#include "radio/spec_observe.h"
++#endif
+ 
+ typedef struct {
+ 	uint32_t lo, hi;
+@@ -38,6 +41,44 @@ static bool first_pass, tuned;
+ static uint16_t first, last;
+ static bool collecting;
+ 
++#if CONFIG_SPEC_CONFIRM
++#include "hal_time.h"
++static struct {
++	uint32_t stamp;
++	uint8_t candidates[(SPEC_POINTS_MAX + 7) / 8];
++	uint8_t cursor, index;
++	unsigned open, hold;
++	bool checking, listening;
++} weak;
++
++void spectrum_noise_limits(unsigned open, unsigned hold)
++{
++	weak.open = open;
++	weak.hold = hold;
++}
++
++static bool fm_heard(const radio_status_t *s, bool holding)
++{
++	int floor = cfg.sq_dbm - 16;
++	if (floor < -120)
++		floor = -120;
++	return s->noise != 255 && s->rssi_dbm < 0 && s->noise < (holding ? weak.hold : weak.open) &&
++		s->rssi_dbm >= floor - (holding ? SPEC_HYST_DB : 0);
++}
++
++static uint32_t caught;
++
++uint32_t spectrum_take_catch(void)
++{
++	taskENTER_CRITICAL();
++	uint32_t hz = st.running && seen_seq == pending_seq ? caught : 0;
++	caught = 0;
++	taskEXIT_CRITICAL();
++	return hz;
++}
++#endif
++#define BAND_WAIT_MS SPEC_LISTEN_POLL_MS
++
+ static uint32_t point_hz(uint16_t i)
+ {
+ 	return cfg.start_hz + (uint32_t)i * cfg.step_hz;
+@@ -63,6 +104,9 @@ void spectrum_get(spec_state_t *s, uint8_t *out, uint16_t n)
+ 	*s = st;
+ 	if (seen_seq != pending_seq) {
+ 		s->listen_hz = 0;
++#if CONFIG_SPEC_OBSERVE
++		s->sub_id = 0;
++#endif
+ 		s->pos = 0;
+ 		memset(out, SPEC_LVL_NONE, n);
+ 	} else {
+@@ -98,6 +142,11 @@ static bool blacklisted(range_t band)
+ static bool add_ban(uint32_t hz, bool prefer_live)
+ {
+ 	taskENTER_CRITICAL();
++#if CONFIG_SPEC_CONFIRM
++	if (prefer_live && playing.lo)
++		hz = playing.lo;
++	else
++#endif
+ 	if (prefer_live && st.listen_hz)
+ 		hz = st.listen_hz;
+ 	range_t band = { hz, hz };
+@@ -178,9 +227,12 @@ void spectrum_hear_stop(void)
+ 
+ static bool auto_muted;
+ 
+-static void listen_end(void)
++static void clear_band(void)
+ {
+ 	taskENTER_CRITICAL();
++#if CONFIG_SPEC_CONFIRM
++	weak.checking = weak.listening = false;
++#endif
+ 	if (playing.lo) {
+ 		st.pos = last;	// resume beyond the whole run, even if the peak was at its start
+ 		if (skip_req) {
+@@ -194,6 +246,14 @@ static void listen_end(void)
+ 	st.listen_hz = 0;
+ 	skip_req = false;
+ 	taskEXIT_CRITICAL();
++}
++
++static void listen_end(void)
++{
++#if CONFIG_SPEC_OBSERVE
++	observe(false);
++#endif
++	clear_band();
+ 	if (!auto_muted)
+ 		speaker(false);
+ 	auto_muted = false;
+@@ -210,6 +270,30 @@ static void finish_pass(void)
+ 	st.sweeps++;
+ }
+ 
++static bool open_peak(range_t band, uint16_t peak, int16_t peak_dbm, uint32_t now_ms)
++{
++	taskENTER_CRITICAL();
++	bool play = seen_seq == pending_seq && !hear_req_hz && !skip_req && !blacklisted(band);
++	if (play) {
++		playing = band;
++		st.pos = peak;
++		st.listen_dbm = peak_dbm;
++		st.listen_hz = point_hz(peak);
++#if CONFIG_SPEC_CONFIRM
++		caught = st.listen_hz;
++#endif
++		loud_ms = now_ms;
++	}
++	taskEXIT_CRITICAL();
++	if (play) {
++		speaker(true);
++#if CONFIG_SPEC_OBSERVE
++		observe(true);
++#endif
++	}
++	return play;
++}
++
+ static bool finish_band(uint32_t now_ms)
+ {
+ 	collecting = false;
+@@ -225,20 +309,48 @@ static bool finish_band(uint32_t now_ms)
+ 	int16_t peak_dbm = spec_lvl_dbm(lvl[peak]);
+ 	if (suppress || !tune(peak))
+ 		return false;
++	return open_peak(band, peak, peak_dbm, now_ms);
++}
++
++#if CONFIG_SPEC_CONFIRM
++// Defer weak checks until after the strong sweep. Rotate priority to avoid starvation.
++static bool start_weak(void)
++{
++	int best = -1;
++	for (unsigned j = 0; j < cfg.points; j++) {
++		unsigned i = (weak.cursor + j) % cfg.points;
++		if (!(weak.candidates[i / 8] & (1u << (i % 8))))
++			continue;
++		if ((i && lvl[i-1] > lvl[i]) || (i+1 < cfg.points && lvl[i+1] > lvl[i]))
++			continue;
++		best = (int)i;
++		break;
++	}
++	memset(weak.candidates, 0, sizeof weak.candidates);
++	if (best < 0)
++		return false;
++	weak.cursor = (uint8_t)(best + 1);
++	uint32_t hz = point_hz((uint16_t)best);
++	range_t band = { hz, hz };
+ 	taskENTER_CRITICAL();
+-	bool play = seen_seq == pending_seq && !hear_req_hz && !blacklisted(band);
+-	if (play) {
++	bool ok = seen_seq == pending_seq && !hear_req_hz && !blacklisted(band);
++	if (ok) {
+ 		playing = band;
+-		st.pos = peak;
+-		st.listen_dbm = peak_dbm;
+-		st.listen_hz = point_hz(peak);
+-		loud_ms = now_ms;
++		last = cfg.points - 1u;	// Resume at wrap, not in the middle of the completed survey.
+ 	}
+ 	taskEXIT_CRITICAL();
+-	if (play)
+-		speaker(true);
+-	return play;
++	if (!ok)
++		return false;
++	if (!tune((uint16_t)best)) {
++		clear_band();
++		return false;
++	}
++	weak.stamp = hal_micros();
++	weak.index = (uint8_t)best;
++	weak.checking = true;
++	return true;
+ }
++#endif
+ 
+ // An untunable point and the right edge both terminate a run before the sweep can wrap.
+ static uint32_t advance(uint32_t now_ms)
+@@ -248,7 +360,11 @@ static uint32_t advance(uint32_t now_ms)
+ 		uint16_t p = (uint16_t)(st.pos + 1u);
+ 		if (p >= cfg.points) {
+ 			if (collecting && finish_band(now_ms))
++				return BAND_WAIT_MS;
++#if CONFIG_SPEC_CONFIRM
++			if (!first_pass && cfg.listen && start_weak())
+ 				return SPEC_LISTEN_POLL_MS;
++#endif
+ 			p = 0;
+ 			if (!first_pass)
+ 				finish_pass();
+@@ -261,13 +377,20 @@ static uint32_t advance(uint32_t now_ms)
+ 		}
+ 		lvl[p] = SPEC_LVL_NONE;
+ 		if (collecting && finish_band(now_ms))
+-			return SPEC_LISTEN_POLL_MS;
++			return BAND_WAIT_MS;
+ 	}
+ 	return 50;
+ }
+ 
+ static void restart(void)
+ {
++#if CONFIG_SPEC_CONFIRM
++	if (weak.checking)
++		clear_band();
++	memset(weak.candidates, 0, sizeof weak.candidates);
++	weak.cursor = 0;
++	caught = 0;
++#endif
+ 	if (st.listen_hz != 0)
+ 		listen_end();
+ 	memset(lvl, SPEC_LVL_NONE, sizeof lvl);
+@@ -303,6 +426,11 @@ void spectrum_end(void)
+ {
+ 	if (!st.running)
+ 		return;
++#if CONFIG_SPEC_CONFIRM
++	if (weak.checking)
++		clear_band();
++	caught = 0;
++#endif
+ 	if (st.listen_hz != 0)
+ 		listen_end();
+ 	st.running = false;
+@@ -318,6 +446,27 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		return advance(now_ms);
+ 	}
+ 	uint32_t want = hear_req_hz;
++#if CONFIG_SPEC_CONFIRM
++	if (weak.checking) {
++		if (want) {
++			clear_band();
++		} else {
++			uint32_t elapsed = hal_micros() - weak.stamp;
++			if (elapsed < 25000u)
++				return (25000u - elapsed + 999u) / 1000u;
++			radio_status_t sample;
++			board.radio->status(&sample);
++			weak.checking = false;
++			if (fm_heard(&sample, false) && open_peak(playing, weak.index, sample.rssi_dbm, now_ms)) {
++				weak.listening = true;
++				lvl[weak.index] = enc(sample.rssi_dbm);
++				return SPEC_LISTEN_POLL_MS;
++			}
++			clear_band();
++			return advance(now_ms);
++		}
++	}
++#endif
+ 	if (want != 0 || hearing_hz != 0) {
+ 		radio_status_t hs;
+ 		if (want != 0 && want != hearing_hz) {
+@@ -358,6 +507,10 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		st.listen_dbm = rs.rssi_dbm;
+ 		// Hold the frequency, not the speaker. Once muted, only a new opening refreshes the hold.
+ 		bool audible = rs.rssi_dbm >= cfg.sq_dbm - (auto_muted ? 0 : SPEC_HYST_DB);
++#if CONFIG_SPEC_CONFIRM
++		if (weak.listening)
++			audible = fm_heard(&rs, !auto_muted);
++#endif
+ 		if (audible)
+ 			loud_ms = now_ms;
+ 		taskENTER_CRITICAL();
+@@ -370,17 +523,36 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		if (audible == auto_muted) {
+ 			auto_muted = !audible;
+ 			speaker(audible);
++#if CONFIG_SPEC_OBSERVE
++			observe(audible);
++#endif
+ 		}
++#if CONFIG_SPEC_OBSERVE
++		if (audible)
++			poll_tones();
++#endif
+ 		return SPEC_LISTEN_POLL_MS;
+ 	}
+ 	uint32_t hz = point_hz(pos);
++#if CONFIG_SPEC_CONFIRM
++	bool candidate = cfg.listen && rs.rssi_dbm < cfg.sq_dbm && fm_heard(&rs, false);
++#endif
+ 	for (uint8_t i = 0; i < skip_n; i++) {
+ 		if (hz >= skipped[i].lo && hz <= skipped[i].hi) {
+ 			observed |= 1u << i;
++#if CONFIG_SPEC_CONFIRM
++			candidate = false;
++			if (fm_heard(&rs, true) || rs.noise == 255)
++				busy |= 1u << i;
++#endif
+ 			if (rs.rssi_dbm >= cfg.sq_dbm - SPEC_HYST_DB)
+ 				busy |= 1u << i;
+ 		}
+ 	}
++#if CONFIG_SPEC_CONFIRM
++	if (candidate)
++		weak.candidates[pos / 8] |= 1u << (pos % 8);
++#endif
+ 	if (cfg.listen && rs.rssi_dbm >= cfg.sq_dbm) {
+ 		if (!collecting)
+ 			first = pos;
+@@ -388,7 +560,7 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		collecting = true;
+ 	} else if (collecting && finish_band(now_ms)) {
+ 		tuned = false;
+-		return SPEC_LISTEN_POLL_MS;
++		return BAND_WAIT_MS;
+ 	}
+ 	return advance(now_ms);
+ }
+diff --git a/core/radio/spectrum.h b/core/radio/spectrum.h
+index 42ac23d..dc643f7 100644
+--- a/core/radio/spectrum.h
++++ b/core/radio/spectrum.h
+@@ -5,6 +5,8 @@
+ // With listen on (a hybrid squelch, as Karina's spectrum on the UV-K5 does) the sweep stops on a point whose signal
+ // passes the threshold and plays it in FM until it has been quiet for the hold time, then sweeps on. Frequencies the user
+ // blacklisted are swept but never stopped on.
++// CONFIG_SPEC_CONFIRM keeps the fast survey and catch marker. FM opens immediately on eligible peaks.
++// CONFIG_SPEC_OBSERVE labels the audible automatic FM copy only; no tone ever gates audio.
+ // The UI task sets the range and reads the levels; the radio task runs the sweep (spectrum_run) with the board in FM,
+ // tuning only the RF chip's frequency between points (hal_radio_t.sweep_tune).
+ #ifndef RADIO_SPECTRUM_H
+@@ -34,6 +36,10 @@ typedef struct {
+ 
+ typedef struct {
+ 	uint32_t sweeps;	// sweeps completed since the screen took the receiver
++#if CONFIG_SPEC_OBSERVE
++	// Audible automatic FM only: CTCSS tenths of Hz or one-based normal/inverse DCS indices in bytes 2/3.
++	uint32_t sub_id;
++#endif
+ 	uint16_t pos;		// the point being read now
+ 	uint32_t listen_hz;	// the frequency played now, 0 = sweeping
+ 	int16_t listen_dbm;
+@@ -58,6 +64,12 @@ static inline uint16_t spec_peak(const uint8_t *v, uint16_t n, uint16_t at, int1
+ void spectrum_set(const spec_cfg_t *c);
+ // UI task: the state and the last level of each point (n of them, from point 0)
+ void spectrum_get(spec_state_t *s, uint8_t *lvl, uint16_t n);
++#if CONFIG_SPEC_CONFIRM
++// Radio task: FM noise limits for one settled below-SQ check per pass. Strong peaks still open immediately.
++void spectrum_noise_limits(unsigned open, unsigned hold);
++// UI only: consume the latest automatic catch, even if its hold has already ended.
++uint32_t spectrum_take_catch(void);
++#endif
+ // UI task: leave the automatic listen band until a quiet sweep. Long SK2 bans the live band or marker.
+ void spectrum_skip(void);
+ bool spectrum_ban_current(uint32_t marker);
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 3492c13..c583af1 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -10560,6 +10560,7 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #endif
+ #if CONFIG_GPS_SKY
+ 	[SCR_GPS] = &ui_gps_screen,
++#endif
+ #if CONFIG_RSSI_GRAPH
+ 	[SCR_RSSI_GRAPH] = &ui_rssi_graph_screen,
+ #endif
+@@ -10572,7 +10573,6 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #if CONFIG_MONITOR_SCAN || CONFIG_CW
+ 	[SCR_SIGNAL_TOOLS] = &signal_tools_screen,
+ #endif
+-#endif
+ #if CONFIG_SATELLITE_TLE
+ 	[SCR_SATELLITE_PASSES] = &ui_satellite_passes_screen,
+ 	[SCR_SATELLITE] = &ui_satellite_screen,
+diff --git a/core/ui/ui_spectrum.c b/core/ui/ui_spectrum.c
+index 5e0bd0c..5f59b74 100644
+--- a/core/ui/ui_spectrum.c
++++ b/core/ui/ui_spectrum.c
+@@ -13,6 +13,7 @@
+ //   SK2           skip the playing band until quiet; long SK2 bans the band (else the marker); long 0 clears bans
+ //   long 6        identify playing frequency or marker (2 s per DMR/P25 profile); Back stops and resumes sweep
+ //   cyan ticks    last eight confirmed digital frequencies this visit; exact target shows mode and CC/NAC/RAN
++//   CONFIG_SPEC_CONFIRM: 3 ms initial survey, automatic FM catches pin the marker until moved or replaced
+ //   Back          leave (the channel comes back)
+ // While the screen is open the receiver is the sweep's: no channel, no calls, no transmit.
+ #include "config.h"
+@@ -24,6 +25,9 @@
+ #include "gfx.h"
+ #include "font.h"
+ #include "radio/spectrum.h"
++#if CONFIG_SPEC_OBSERVE
++#include "radio/tones.h"
++#endif
+ #if CONFIG_MONITOR_SCAN
+ #include "radio/monitor_cw.h"	// the modes the Frequency Scan probes
+ #endif
+@@ -58,7 +62,12 @@ static const preset_t presets[] = {
+ // Kept between visits
+ static bool inited;
+ static spec_window_t window = { .step = 4, .count = 80 };
++#if CONFIG_SPEC_CONFIRM
++static uint8_t settle_i, preset_i = N(presets) - 1u;
++static uint32_t pinned;
++#else
+ static uint8_t settle_i = 1, preset_i = N(presets) - 1u;
++#endif
+ static bool wide = true, listen = true;
+ static int16_t sq_dbm = -100;
+ #define marker window.cursor
+@@ -83,9 +92,31 @@ static uint16_t points(void) { return window.count; }
+ static uint32_t step_hz(void) { return spec_steps[window.step]; }
+ static uint32_t start_hz(void) { return window.start; }
+ // Keep the detent independent of the resolved column so the knob can leave a broad signal.
++#if CONFIG_SPEC_CONFIRM
++static bool catch_peak(void)
++{
++	uint32_t hz = spectrum_take_catch();
++	if (!hz || hz < start_hz() || hz > spec_end(window) || (hz - start_hz()) % step_hz())
++		return false;
++	marker = (uint16_t)((hz - start_hz()) / step_hz());
++	pinned = hz;
++	return true;
++}
++
++static uint16_t selected(void)
++{
++	return pinned ? marker : spec_peak(lvl, points(), marker, sq_dbm);
++}
++#else
+ static uint16_t selected(void) { return spec_peak(lvl, points(), marker, sq_dbm); }
++#endif
+ static uint32_t marker_hz(void) { return start_hz() + (uint32_t)selected() * step_hz(); }
++#if CONFIG_SPEC_CONFIRM
++// The marker already follows confirmed audio. A manual move overrides even a still-playing catch.
++static uint32_t target_hz(void) { return marker_hz(); }
++#else
+ static uint32_t target_hz(void) { return !hearing && ss.listen_hz ? ss.listen_hz : marker_hz(); }
++#endif
+ 
+ static spec_band_t rx_band(uint8_t i)
+ {
+@@ -100,6 +131,10 @@ static spec_band_t limits(void)
+ static void apply(void)
+ {
+ 	spec_limit(&window, limits());
++#if CONFIG_SPEC_CONFIRM
++	if (pinned != start_hz() + marker * step_hz())
++		pinned = 0;
++#endif
+ 	ss.listen_hz = 0;
+ 	spec_cfg_t c = {
+ 		.start_hz = start_hz(), .step_hz = step_hz(), .points = points(), .settle_ms = settle_tab[settle_i],
+@@ -229,6 +264,9 @@ bool ui_spectrum_tick(void)
+ #endif
+ 	// STOP may still own RX when the screen returns. Retry until the sweep acknowledges.
+ 	spectrum_get(&ss, lvl, points());
++#if CONFIG_SPEC_CONFIRM
++	bool changed = catch_peak();
++#endif
+ 	if (!ss.running) {
+ 		held = radio_req_spectrum(true, 0) || held;
+ 		return false;
+@@ -238,7 +276,11 @@ bool ui_spectrum_tick(void)
+ 		sweeps_seen = ss.sweeps;
+ 		return true;
+ 	}
++#if CONFIG_SPEC_CONFIRM
++	return changed || ss.listen_hz != 0;
++#else
+ 	return ss.listen_hz != 0;
++#endif
+ }
+ 
+ static void draw_header(void)
+@@ -279,6 +321,25 @@ static void draw_info(void)
+ 		gfx_text(&font_5x8, 0, Y_INFO, ui_st.toast, ui_col.warn);
+ 		return;
+ 	}
++#if CONFIG_SPEC_OBSERVE
++	if (ss.sub_id && ss.listen_hz == target_hz() && !hearing && !entering) {
++		if (ss.sub_id <= UINT16_MAX) {
++			sb_tone(&b, &(subtone_t){ TONE_CTCSS, (uint16_t)ss.sub_id });
++			sb_str(&b, " Hz");
++		} else {
++			unsigned normal = (ss.sub_id >> 16) & 255u, inverse = ss.sub_id >> 24;
++			if (normal)
++				sb_tone(&b, &(subtone_t){ TONE_DCS, tones_dcs[normal-1] });
++			if (normal && inverse)
++				sb_chr(&b, '/');
++			if (inverse)
++				sb_tone(&b, &(subtone_t){ TONE_DCS_INV, tones_dcs[inverse-1] });
++		}
++		sb_str(&b, wide ? " 25k" : " 12.5k");
++		gfx_text(&font_5x8, 0, Y_INFO, buf, C_CYAN);
++		return;
++	}
++#endif
+ #if CONFIG_MONITOR_SCAN
+ 	for (unsigned i = 0; i < N(ids.recent); ++i) {
+ 		const spec_id_t *hit = &ids.recent[i];
+@@ -335,13 +396,18 @@ static void draw_graph(void)
+ 			continue;
+ 		int y = dbm_y(spec_lvl_dbm(lvl[i]));
+ 		int x = column(i, n), cw = column(i + 1, n) - x;
+-		gfx_fill(x, y, cw > 2 ? cw - 1 : cw, Y_GRAPH + H_GRAPH - y, y <= sq_y ? C_YELLOW : C_CYAN);
++		gfx_fill(x, y, cw > 2 ? cw - 1 : cw, Y_GRAPH + H_GRAPH - y,
++			 spec_lvl_dbm(lvl[i]) >= sq_dbm ? C_YELLOW : C_CYAN);
+ 	}
+ 	for (int x = 0; x < W; x += 3)	// the threshold, dashed: red while listening is on
+ 		gfx_hline(x, sq_y, 2, listen ? C_RED : C_GRID);
+ 	uint16_t index = selected();
+ 	int mx = (column(index, n) + column(index + 1, n)) / 2;
+-	gfx_vline(mx, Y_GRAPH, H_GRAPH, C_WHITE);
++	int height = H_GRAPH;
++	if (column(index + 1, n) - column(index, n) == 1 && lvl[index])
++		height = dbm_y(spec_lvl_dbm(lvl[index])) - Y_GRAPH;
++	if (height > 0)
++		gfx_vline(mx, Y_GRAPH, height, C_WHITE);
+ #if CONFIG_MONITOR_SCAN
+ 	for (unsigned i = 0; i < N(ids.recent); ++i) {
+ 		int j = spec_id_index(window, ids.recent[i].hz);
+@@ -437,6 +503,9 @@ static void release(void)
+ 
+ static void spectrum_enter(void)
+ {
++#if CONFIG_SPEC_CONFIRM
++	pinned = 0;
++#endif
+ #if CONFIG_MONITOR_SCAN
+ 	memset(&ids, 0, sizeof ids);
+ #endif
+@@ -556,6 +625,9 @@ static bool entry_key(const input_event_t *ev)
+ 
+ static void peak(void)
+ {
++#if CONFIG_SPEC_CONFIRM
++	pinned = 0;
++#endif
+ 	uint8_t best = 0;
+ 	for (uint16_t i = 0; i < points(); i++) {
+ 		if (lvl[i] > best) {
+@@ -569,6 +641,10 @@ bool ui_spectrum_key(const input_event_t *ev)
+ {
+ 	if (!held)
+ 		return false;
++#if CONFIG_SPEC_CONFIRM
++	if (catch_peak())
++		ui_dirty();
++#endif
+ 	if (ev->action == ACT_PTT) {
+ 		if (ev->gesture == GESTURE_DOWN)
+ 			capture();
+@@ -591,6 +667,10 @@ bool ui_spectrum_key(const input_event_t *ev)
+ 	if (ev->action == ACT_ENC_STEP) {
+ 		uint32_t before = start_hz();
+ 		int ticks = ev->value;
++#if CONFIG_SPEC_CONFIRM
++		if (ticks)
++			pinned = 0;
++#endif
+ 		while (ticks) {
+ 			if (spec_turn(&window, ticks > 0, board_band_count(), rx_band))
+ 				ui_toast(ticks > 0 ? "Next RX band" : "Previous RX band");
+diff --git a/core/usbaudio/audio_mux.c b/core/usbaudio/audio_mux.c
+index 310c064..53f43db 100644
+--- a/core/usbaudio/audio_mux.c
++++ b/core/usbaudio/audio_mux.c
+@@ -34,6 +34,82 @@ static volatile uint32_t aprs_wr, aprs_rd;	// the audio task writes, the radio t
+ #endif
+ static audio_mux_stats_t st;
+ 
++#if CONFIG_SPEC_OBSERVE
++#include "hal_time.h"
++#if !CONFIG_APRS_RX || !CONFIG_SPEC_CONFIRM || !CONFIG_SUBTONE || !CONFIG_SPECTRUM
++#error Spectrum observer requires APRS RX, confirmed Spectrum and subtone support
++#endif
++#undef stream_wanted
++#define stream_wanted (host_rx_on || aprs_on || (tap.session & 1u))
++static struct {
++	uint32_t session, seen, wr, rd, stamp, gap;
++	uint32_t acc[4], prev[4];
++	int16_t ring[64];
++} tap;
++_Static_assert(AUDIO_BLOCK_SAMPLES == 160 && sizeof tap <= 192, "observer budget");
++
++void audio_mux_observe(bool on)
++{
++	uint32_t session = __atomic_load_n(&tap.session, __ATOMIC_ACQUIRE);
++	if ((session & 1u) != (unsigned)on) {
++		__atomic_store_n(&tap.session, session + 1u, __ATOMIC_RELEASE);
++		__atomic_store_n(&tap.rd, __atomic_load_n(&tap.wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++	}
++}
++
++// Audio task: four integrators, decimation by ten and four combs. Unsigned wrap is intentional.
++static void observe_block(const int16_t *pcm, uint32_t session)
++{
++	uint32_t now = hal_millis();
++	if (session != tap.seen || now - tap.stamp > 32u) {
++		memset(tap.acc, 0, sizeof tap.acc);
++		memset(tap.prev, 0, sizeof tap.prev);
++		if (session == tap.seen)
++			__atomic_store_n(&tap.gap, 1, __ATOMIC_RELEASE);
++		tap.seen = session;
++	}
++	__atomic_store_n(&tap.stamp, now, __ATOMIC_RELEASE);
++	uint32_t w = tap.wr;
++	if (w - __atomic_load_n(&tap.rd, __ATOMIC_ACQUIRE) > 48u) {
++		__atomic_store_n(&tap.gap, 1, __ATOMIC_RELEASE);
++		tap.seen = 0;
++		return;
++	}
++	for (unsigned i = 0; i < 16; i++) {
++		for (unsigned n = 0; n < 10; n++) {
++			tap.acc[0] += (uint32_t)*pcm++;
++			for (unsigned j = 1; j < 4; j++)
++				tap.acc[j] += tap.acc[j-1];
++		}
++		uint32_t y = tap.acc[3];
++		for (unsigned j = 0; j < 4; j++) {
++			uint32_t v = y;
++			y -= tap.prev[j];
++			tap.prev[j] = v;
++		}
++		tap.ring[(w+i) & 63u] = (int32_t)y / 10000;
++	}
++	if (session == __atomic_load_n(&tap.session, __ATOMIC_ACQUIRE))
++		__atomic_store_n(&tap.wr, w + 16u, __ATOMIC_RELEASE);
++}
++
++int audio_mux_observation(int16_t *sample)
++{
++	uint32_t r = tap.rd;
++	uint32_t w = __atomic_load_n(&tap.wr, __ATOMIC_ACQUIRE);
++	if (__atomic_exchange_n(&tap.gap, 0, __ATOMIC_ACQ_REL) ||
++	    (r == w && hal_millis() - __atomic_load_n(&tap.stamp, __ATOMIC_ACQUIRE) > 40u)) {
++		__atomic_store_n(&tap.rd, w, __ATOMIC_RELEASE);
++		return -1;
++	}
++	if (r == w)
++		return 0;
++	*sample = tap.ring[r & 63u];
++	__atomic_store_n(&tap.rd, r + 1u, __ATOMIC_RELEASE);
++	return 1;
++}
++#endif
++
+ static void rx_put(const int16_t *pcm, uint32_t n)
+ {
+ 	uint32_t room = AUDIO_MUX_RX_CAP - (rx_wr - rx_rd);
+@@ -54,6 +130,15 @@ static void block(const int16_t *mic, int16_t *spk, void *ctx)
+ {
+ 	(void)ctx;
+ 	st.blocks++;
++#if CONFIG_SPEC_OBSERVE
++	uint32_t session = __atomic_load_n(&tap.session, __ATOMIC_ACQUIRE);
++	if (session & 1u) {
++		if (mic && !host_tx_dmr && !prim_cb)
++			observe_block(mic, session);
++		else
++			__atomic_store_n(&tap.gap, 1, __ATOMIC_RELEASE);
++	}
++#endif
+ 	const int16_t *in = mic;
+ 	if (host_tx_dmr) {
+ 		pcm_slip_pull(&slip, host_mic, AUDIO_BLOCK_SAMPLES);
+@@ -281,6 +366,9 @@ void audio_mux_slip_stats(pcm_slip_stats_t *out)
+ void audio_mux_reset(void)
+ {
+ 	hw = NULL;
++#if CONFIG_SPEC_OBSERVE
++	memset(&tap, 0, sizeof tap);
++#endif
+ 	memset(&wrapped, 0, sizeof wrapped);
+ 	prim_cb = NULL;
+ 	prim_ctx = NULL;
+diff --git a/core/usbaudio/audio_mux.h b/core/usbaudio/audio_mux.h
+index c8dd31c..292d0e2 100644
+--- a/core/usbaudio/audio_mux.h
++++ b/core/usbaudio/audio_mux.h
+@@ -77,6 +77,11 @@ uint32_t audio_mux_aprs_read(int16_t *pcm, uint32_t n);
+ 
+ // Radio task: start or stop the board's stream as the host side needs (every poll)
+ void audio_mux_service(uint32_t now_ms);
++#if CONFIG_SPEC_OBSERVE
++// Radio task only. Independent 800 Hz copy; -1 means a discontinuity, 0 empty, 1 sample.
++void audio_mux_observe(bool on);
++int audio_mux_observation(int16_t *sample);
++#endif
+ 
+ // FM transmit audio for hal_audio_tap_t.fm_tx_inject (the board's interrupt)
+ void audio_mux_fm_pull(int16_t *pcm, uint16_t n);
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index b6ad87b..a84b5b3 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -230,6 +230,24 @@ The TX tone and the stored channel stay as they were. The debug `channel` view r
+ 
+ ### 2.4 Spectrum (CONFIG_SPECTRUM)
+ 
++With `CONFIG_SPEC_CONFIRM` the survey starts at 3 ms and the latest automatic catch pins the marker.
++At wrap at most one below-SQ local maximum gets a second look, in rotating grid order. It must be within
++16 dB of SQ and at least -120 dBm, with noise below the FM opening line on both survey and fresh reads.
++The latter starts at least 25 ms after retune completion. The active squelch level selects the VFO noise
++threshold (default level for open squelch), including the FM level-one margin. Only these catches use
++the FM close line plus 3 dB RSSI floor hysteresis until muted; reopening requires the opening criteria.
++Skipped points stay suppressed until a valid quiet pass. Yellow graph bars indicate the primary SQ
++criterion, not the secondary noise decision. An exact grid match is still required to sample a frequency.
++
++After retuning to an eligible run's strongest point, FM opens immediately without another RSSI gate.
++The normal 25 ms polls, quiet tail, manual Skip, ban and digital handoff remain in force.
++
++`CONFIG_SPEC_OBSERVE` reads a private decimated copy of the 8 kHz input during audible automatic FM.
++Two consistent 400 ms tone windows or three repeated 23-bit words with multiple agreeing sampling phases
++are required. DCS uses 134.4 bit/s, low bit first, positive for one in normal polarity. Equivalent cyclic
++names are displayed together. Mute, stream gaps and session changes discard evidence. Identification
++never changes tuning, squelch or audio. Hardware filtering and polarity may affect the result.
++
+ Tools > Spectrum, or a long 5 on the home screen, sweeps a range of points and shows the signal strength of each: a
+ graph from -130 to -40 dBm, a waterfall of the last sweeps under it, a marker and the listen threshold.
+ 
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+index 7679887..50f34f1 100644
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -79,6 +79,20 @@ and the saved scan list are unchanged. Before any signal has stopped the scan, t
+ 
+ ## Spectrum FM listening
+ 
++Spectrum can also catch a weak cyan peak up to 16 dB below SQ if FM noise is low on both the sweep and
++a settled recheck. Only one such peak is checked per pass. Raising SQ raises that lower limit too. Choose
++a step and start frequency that put the wanted channel on the grid. Yellow means the reading reached SQ.
++Use SK2 to skip a signal until quiet; a long press bans it.
++
++The fast survey starts at 3 ms. Press **4** to change speed or **6** for 12.5 or 25 kHz. Listen opens
++on the first eligible peak, including short bursts. Press SK2 to skip or hold it to ban. The marker stays
++on the catch until moved or replaced. **OK** captures the selection, long **6** starts digital identification,
++and SK1 temporarily monitors the marker.
++
++The optional passive observer shows a steady FM subtone such as `77.0 Hz` or `D023N/D047I` during
++automatic listening. The two names describe the same waveform. A missing label does not rule out a tone.
++This is analog squelch signaling, not a DMR decoder, and never controls the speaker.
++
+ In **Tools > Spectrum**, with **Listen** on, the speaker mutes as soon as the signal drops more than 3 dB
+ below the threshold. The radio stays on the same frequency for 1.5 seconds after the last audible signal.
+ If a reply reaches the threshold, the speaker opens again. Otherwise the sweep resumes. Hold **SK1** to
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index fc49668..c7cf82f 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -1351,6 +1351,20 @@ run-watchdog: watchdogTest
+ # The spectrum sweep (core/radio/spectrum.c, CONFIG_SPECTRUM) against a fake receiver; stubs/spectrum/ holds the
+ # stand-in FreeRTOS headers
+ SPECT   := spectrumTest.c $(CORE)/radio/spectrum.c
++
++.PHONY: observe-test
++observe-test:
++	$(CC) $(CFLAGS) -Istubs/spectrum -I$(ROOT)/hal -I$(CORE)/ui -DCONFIG_MONITOR_SCAN=1 \
++		-DCONFIG_APRS_RX=1 -DCONFIG_SUBTONE=1 -DCONFIG_SPECTRUM=1 -DCONFIG_SPEC_CONFIRM=1 -DCONFIG_SPEC_OBSERVE=1 \
++		-o observeTest observeTest.c $(CORE)/radio/spectrum.c $(CORE)/ui/fmt.c $(CORE)/ui/i18n.c \
++		$(CORE)/radio/tones.c $(CORE)/usbaudio/audio_mux.c $(CORE)/usbaudio/pcm_slip.c $(ROOT)/drivers/rf/subaudio/subaudio.c -lm
++	./observeTest
++
++.PHONY: confirm-test
++confirm-test:
++	$(CC) $(CFLAGS) -Istubs/spectrum -I$(ROOT)/hal -I$(CORE)/ui -DCONFIG_MONITOR_SCAN=1 \
++		-DCONFIG_SPECTRUM=1 -DCONFIG_SPEC_CONFIRM=1 -o confirmTest confirmTest.c $(CORE)/radio/spectrum.c $(CORE)/ui/fmt.c $(CORE)/ui/i18n.c
++	./confirmTest
+ TESTS   += spectrumTest
+ spectrumTest: $(SPECT) $(CORE)/radio/spectrum.h $(ROOT)/hal/hal_radio.h $(wildcard stubs/spectrum/*.h)
+ 	$(CC) $(CFLAGS) -Istubs/spectrum -I$(ROOT)/hal -Wshadow -DCONFIG_SPECTRUM=1 -o $@ $(SPECT)
+diff --git a/tests/host/confirmTest.c b/tests/host/confirmTest.c
+new file mode 100644
+index 0000000..24406f9
+--- /dev/null
++++ b/tests/host/confirmTest.c
+@@ -0,0 +1,252 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++#include <assert.h>
++#include <stdio.h>
++#include "ui/ui_spectrum.c"
++
++ui_state_t ui_st;
++ui_colors_t ui_col;
++const font_t font_5x8 = {0};
++static uint32_t clock_us, current, captured, identified, retuned;
++static int samples, opens, paints;
++static bool audible, invalid, fail;
++static radio_bw_t filter;
++static int16_t signal[160];
++static uint8_t noise[160];
++static color_t bar[160];
++static int line_height;
++uint32_t hal_micros(void) { return clock_us; }
++void ui_push(uint8_t scr, uint16_t arg) { assert(scr == SCR_MONITOR_SCAN); }
++void ui_dirty(void) {}
++void ui_toast(const char *s) {}
++void ui_go_home(void) { assert(captured); }
++void radio_req_vfo(bool on) { assert(on); }
++void radio_req_vfo_set(uint32_t hz) { captured = hz; }
++bool radio_req_spectrum(bool on, uint32_t hz) { if (hz) identified = hz; return true; }
++const radio_view_t *ui_view(void) { static radio_view_t v; return &v; }
++void gfx_clear(color_t c) {}
++void gfx_pixel(int x, int y, color_t c) {}
++void gfx_hline(int x, int y, int w, color_t c) { if (y >= Y_WF) paints++; }
++void gfx_vline(int x, int y, int h, color_t c) { if (c == C_WHITE) line_height = h; }
++void gfx_fill(int x, int y, int w, int h, color_t c) { if (w == 1) bar[x] = c; }
++int gfx_text_width(const font_t *f, const char *s) { return (int)strlen(s) * 6; }
++#if CONFIG_SPEC_OBSERVE
++static char info[40];
++int gfx_text(const font_t *f, int x, int y, const char *s, color_t c) { if (y == Y_INFO) snprintf(info, sizeof info, "%s", s); return 0; }
++#else
++int gfx_text(const font_t *f, int x, int y, const char *s, color_t c) { return 0; }
++#endif
++static bool rx(uint32_t hz, radio_bw_t bw, const subtone_t *tone) { filter = bw; return true; }
++static bool retune(uint32_t hz)
++{
++	if (fail) { fail = false; return false; }
++	current = hz;
++	clock_us += 450;
++	retuned = clock_us;
++	return true;
++}
++static void sample(radio_status_t *s)
++{
++	samples++;
++	*s = invalid ? (radio_status_t){ .rssi_dbm = -140, .noise = 255 } :
++		(radio_status_t){ .rssi_dbm = signal[(current - start_hz()) / step_hz()],
++			.noise = noise[(current - start_hz()) / step_hz()] };
++}
++static void audio(bool on) { audible = on; opens += on; }
++static const hal_radio_t mock = { .rx = rx, .sweep_tune = retune, .status = sample, .audio = audio };
++static const band_t bands[] = {{ .lo_hz = 136000000, .hi_hz = 174000000 },
++	{ .lo_hz = 400000000, .hi_hz = 480000000 }};
++const board_t board = { .radio = &mock, .bands = bands, .band_count = 2 };
++static void key(int action, int gesture)
++{
++	input_event_t event = { .action = action, .gesture = gesture, .value = 1 };
++	assert(ui_spectrum_key(&event));
++}
++static uint32_t at(uint32_t elapsed)
++{
++	clock_us = retuned + elapsed;
++	return spectrum_run(clock_us / 1000);
++}
++static void quiet(void) { for (int i = 0; i < 160; i++) signal[i] = -120; }
++static uint32_t prepare_peak(bool narrow)
++{
++	spectrum_leave();
++	spectrum_end();
++	spectrum_blacklist_clear();
++	quiet();
++	invalid = false;
++	settle_i = 0;
++	inited = true;
++	window = (spec_window_t){ .count = 16, .start = 145000000, .step = 4 };
++	wide = listen = true;
++	spectrum_enter();
++	if (narrow) key(ACT_DIGIT_6, GESTURE_PRESS);
++	spectrum_begin(0);
++	clock_us = 100000;
++	assert(spectrum_run(0) == 3);
++	assert(filter == (narrow ? RADIO_BW_12K5 : RADIO_BW_25K));
++	signal[2] = signal[4] = -99;
++	signal[3] = -70;
++	for (int i = 0; i < 5; i++) assert(at(3000) == 3);
++	int n = samples;
++	assert(at(3000) == 25 && samples == n + 1 && audible);
++	ui_spectrum_tick();
++	assert(ss.listen_hz == current && pinned == current && marker == 3);
++	assert(current == start_hz() + step_hz() * 3);
++	return current;
++}
++static void exercise(bool narrow)
++{
++	uint32_t hz = prepare_peak(narrow);
++	signal[3] = -100;
++	assert(at(8000) == 25 && audible);
++	ui_spectrum_tick();
++	assert(pinned == hz && ss.listen_hz == hz && ss.listen_dbm == -100);
++	quiet();
++	at(33000);
++	assert(!audible);
++	signal[3] = -100;
++	at(58000);
++	assert(audible);
++	quiet();
++	at(1600000);
++	assert(!audible && current == hz + step_hz() * 2);
++	for (int i = 0; i < 16; i++) at(3000);
++	ui_spectrum_tick();
++	assert(!ss.listen_hz && marker == 3 && target_hz() == hz && wf_rows);
++	lvl[2] = 110; lvl[3] = 65;
++	assert(target_hz() == hz);
++	spectrum_draw();
++	assert(paints);
++	key(ACT_DIGIT_6, GESTURE_LONG);
++	assert(identified == hz && resume);
++	hz = prepare_peak(narrow);
++	at(8000);
++	key(ACT_SELECT, GESTURE_PRESS);
++	assert(captured == hz);
++	hz = prepare_peak(narrow);
++	at(8000);
++	key(ACT_AB, GESTURE_PRESS);
++	at(33000);
++	ui_spectrum_tick();
++	assert(!audible && target_hz() == hz);
++	key(ACT_ENC_STEP, GESTURE_PRESS);
++	assert(!pinned && marker == 4);
++	key(ACT_DIGIT_4, GESTURE_PRESS);
++	assert(at(3000) == 5);
++	for (int i = 0; i < 6; i++) {
++		int n = opens;
++		hz = prepare_peak(narrow);
++		assert(opens == n + 1);
++		if (i == 0) signal[3] = -104;
++		if (i == 1) quiet();
++		if (i == 2) invalid = true;
++		if (i == 3) key(ACT_AB, GESTURE_PRESS);
++		if (i == 4) key(ACT_USER_2, GESTURE_LONG);
++		if (i == 5) key(ACT_DIGIT_0, GESTURE_PRESS);
++		assert(at(25000) == (i < 3 ? 25 : 3));
++		ui_spectrum_tick();
++		assert(pinned == hz && !audible && opens == n + 1);
++		if (i < 3) assert(ss.listen_hz == hz);
++		if (i == 1) { key(ACT_DIGIT_6, GESTURE_LONG); assert(identified == hz); }
++	}
++	prepare_peak(narrow);
++	key(ACT_MONITOR, GESTURE_DOWN);
++	at(8000);
++	assert(audible && current == pinned && pinned != 0);
++	key(ACT_MONITOR, GESTURE_UP);
++	at(25000);
++	assert(!audible);
++	prepare_peak(narrow);
++	spectrum_end();
++	assert(at(9000) == 100 && !audible && !spectrum_take_catch());
++}
++static uint32_t pass(void)
++{
++	for (unsigned i = 0; i < 15; i++)
++		assert(at(3000) == 3);
++	return at(3000);
++}
++
++static void weak_test(bool narrow)
++{
++	spectrum_leave();
++	spectrum_end();
++	spectrum_blacklist_clear();
++	quiet();
++	memset(noise, 90, sizeof noise);
++	invalid = false;
++	wide = !narrow;
++	listen = true;
++	settle_i = 0;
++	unsigned i = narrow ? 15 : 0;
++	uint32_t hz = narrow ? 434025000 : 433762500;
++	window = (spec_window_t){ .count = 16, .step = 4 };
++	window.start = hz - i * step_hz();
++	spectrum_enter();
++	spectrum_noise_limits(52, 55);
++	spectrum_begin(0);
++	assert(spectrum_run(0) == 3);
++	signal[i] = -112;
++	noise[i] = 52;
++	assert(pass() == 3 && !audible);
++	noise[i] = 51;
++	signal[i] = -117;
++	assert(pass() == 3 && !audible);
++	signal[i] = -112;
++	assert(pass() == 25 && current == hz && !audible);
++	int n = samples;
++	assert(at(24999) == 1 && samples == n && !audible);
++	invalid = true;
++	assert(at(25000) == 3 && !audible);
++	invalid = false;
++	assert(pass() == 25);
++	noise[i] = 52;
++	assert(at(25000) == 3 && !audible);
++	noise[i] = 51;
++	assert(pass() == 25 && at(25000) == 25 && audible);
++	ui_spectrum_tick();
++	assert(ss.listen_dbm == -112 && pinned == hz && target_hz() == hz);
++	noise[i] = 54;
++	assert(at(50000) == 25 && audible);
++	noise[i] = 55;
++	assert(at(75000) == 25 && !audible);
++	noise[i] = 52;
++	assert(at(100000) == 25 && !audible);
++	noise[i] = 51;
++	assert(at(125000) == 25 && audible);
++	key(ACT_AB, GESTURE_PRESS);
++	assert(at(150000) == 3 && !audible);
++	assert(pass() == 3 && pass() == 3);
++	noise[i] = 90;
++	assert(pass() == 3);
++	noise[i] = 51;
++	assert(pass() == 25);
++	key(ACT_USER_2, GESTURE_LONG);
++	assert(at(25000) == 3 && pass() == 3 && !audible);
++	spectrum_blacklist_clear();
++	assert(pass() == 25);
++	key(ACT_DIGIT_0, GESTURE_PRESS);
++	assert(at(25000) == 3 && pass() == 3 && !audible);
++	window.count = 160;
++	marker = 2;
++	pinned = 0;
++	memset(lvl, 0, sizeof lvl);
++	for (sq_dbm = -100; dbm_y(sq_dbm) != dbm_y(sq_dbm - 1); sq_dbm++) {}
++	lvl[2] = sq_dbm + 159;
++	lvl[3] = sq_dbm + 160;
++	draw_graph();
++	assert(bar[2] == C_CYAN && bar[3] == C_YELLOW && line_height == dbm_y(sq_dbm) - Y_GRAPH);
++	sq_dbm = -100;
++}
++
++int main(void)
++{
++	assert(settle_i == 0 && settle_tab[0] == 3);
++	exercise(false);
++	exercise(true);
++	weak_test(false);
++	weak_test(true);
++	puts("PASS Auto5: both widths, fast strong, weak endpoints, timing, noise, skip/ban, marker, ID, graph");
++	return 0;
++}
+diff --git a/tests/host/observeTest.c b/tests/host/observeTest.c
+new file mode 100644
+index 0000000..ea69366
+--- /dev/null
++++ b/tests/host/observeTest.c
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++#define main listen_regression
++#include "confirmTest.c"
++#undef main
++#include <math.h>
++#include "usbaudio/audio_mux.h"
++#include "rf/subaudio/subaudio.h"
++static audio_block_cb_t callback;
++static bool begin(audio_block_cb_t cb, void *ctx) { callback = cb; return true; }
++static void end(void) { callback = NULL; }
++static const hal_audio_t hw = { .start = begin, .stop = end };
++uint32_t hal_millis(void) { return clock_us / 1000; }
++static unsigned seed = 123;
++static uint32_t run(int tone, uint32_t word, int noise, bool narrow)
++{
++	prepare_peak(narrow);
++	audio_mux_service(hal_millis());
++	assert(callback && audible && !ss.sub_id);
++	for (int j = 0; j < 60; j++) {
++		int16_t input[160], output[160], copy[160];
++		for (int i = 0; i < 160; i++) {
++			int k = j*160+i;
++			seed = seed*1664525u + 1013904223u;
++			int x = ((int)(seed >> 16)-32768)*noise/32768;
++			if (tone) x += (int)(500*sin(2*M_PI*k*tone/80000.));
++			if (word) x += (word >> ((k*21/1250)%23)) & 1 ? 500 : -500;
++			input[i] = copy[i] = x;
++		}
++		clock_us += 20000;
++		callback(input,output,NULL);
++		assert(!memcmp(input,copy,sizeof copy));
++		if (j == 0 && audio_mux_aprs_rx_active()) {
++			assert(audio_mux_aprs_read(output,160)==160 && !memcmp(output,copy,sizeof copy));
++			assert(audio_mux_host_read(output,160)==160 && !memcmp(output,copy,sizeof copy));
++			audio_mux_host_rx(AUDIO_MUX_RX_OFF);
++			audio_mux_aprs_rx(false);
++		}
++		if (j%5 != 0) spectrum_run(hal_millis());
++	}
++	ui_spectrum_tick();
++	spectrum_draw();
++	assert(audible);
++	return ss.sub_id;
++}
++int main(void)
++{
++	audio_mux_reset();
++	audio_mux_wrap(&hw);
++	audio_mux_host_rx(AUDIO_MUX_RX_INPUT);
++	audio_mux_aprs_rx(true);
++	unsigned misses = 0;
++	for (unsigned i = 0; i < TONES_CTCSS_COUNT; i++) {
++		uint32_t got = run(tones_ctcss[i],0,30,i%2);
++		if (got != tones_ctcss[i]) { printf("ct %u got %u\n",tones_ctcss[i],got); misses++; }
++		if (i == 4) assert(strstr(info,"77.0 Hz"));
++	}
++	for (unsigned i = 0; i < TONES_DCS_COUNT; i++) {
++		for (unsigned inv = 0; inv < 2; inv++) {
++			uint32_t word = subaudio_dcs_word(tones_dcs[i]) ^ (inv ? 0x7fffff : 0);
++			uint32_t got = run(0,word,30,inv);
++			if (((got >> (16+8*inv)) & 255) != i+1) { printf("D%03o %u got %x\n",tones_dcs[i],inv,got); misses++; }
++			if (!i && !inv) assert(strstr(info,"D023N/D047I"));
++		}
++	}
++	assert(!run(0,0,0,false));
++	assert(!run(0,0,1000,true));
++	assert(!run(1344,0,0,true));
++	assert(run(770,0,0,false)==770);
++	clock_us += 70000;
++	spectrum_run(hal_millis()); ui_spectrum_tick(); assert(!ss.sub_id);
++	quiet(); spectrum_run(hal_millis()); audio_mux_service(hal_millis()); assert(!callback && !audible);
++	assert(run(770,0,0,true)==770);
++	key(ACT_MONITOR,GESTURE_DOWN); spectrum_run(hal_millis()); audio_mux_service(hal_millis());
++	assert(!callback && audible);
++	spectrum_end();
++	printf("50 CTCSS and 208 DCS inputs: %u misses\n",misses);
++	return misses != 0;
++}
