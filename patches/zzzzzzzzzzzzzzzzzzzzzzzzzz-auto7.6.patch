@@ -1,0 +1,2384 @@
+diff --git a/boards/mduv380/board.mk b/boards/mduv380/board.mk
+index 9f527bf..476e4d2 100644
+--- a/boards/mduv380/board.mk
++++ b/boards/mduv380/board.mk
+@@ -28,6 +28,10 @@ MCU_DEFS   += -DUVF_HSE_XTAL_FIRST=1
+ # The HR_C6000's FM copy mutes I2S playback. Use the prompt input for decoded audio in that mode.
+ MDUV380_PROMPT_PCM ?= 1
+ MCU_DEFS   += -DHRC6000_AIR_PROMPT_PCM=$(MDUV380_PROMPT_PCM)
++# The CSS pin and RX tone search are defined before config/features.mk sets CONFIG_GPS; the C guard
++# SPEC_RX_SCAN (core/config.h) disables the search when GPS is on.
++MCU_DEFS   += -DUVF_CSS_PIN=1
++MCU_DEFS   += -DUVF_RX_SCAN=1
+ # On the Plus the correlator can find the P25 sync but corrupt the payload (RadioFoundry #1001).
+ ifeq ($(POWER),10w)
+ MCU_DEFS   += -DHRC6000_AIR_C4FM_COPY_RX=$(MDUV380_PROMPT_PCM)
+diff --git a/boards/uv380_family/css_guard.h b/boards/uv380_family/css_guard.h
+new file mode 100644
+index 0000000..a4e8eff
+--- /dev/null
++++ b/boards/uv380_family/css_guard.h
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The normal driver cache must never learn the temporary waveform bit.
++// The caller owns page zero and the bus throughout a transaction.
++#define CSS_BIT 0x0020u
++static bool css_locked = true;
++#if SPEC_RX_SCAN
++// Independent of waveform cleanup. A failed restore stays locked until reset.
++static bool probe_locked;
++#endif
++
++static bool css_unsafe(void)
++{
++	return __atomic_load_n(&css_locked, __ATOMIC_ACQUIRE)
++#if SPEC_RX_SCAN
++		|| __atomic_load_n(&probe_locked, __ATOMIC_ACQUIRE)
++#endif
++		;
++}
++
++static bool css_restore(void)
++{
++	uint16_t v, check;
++	if (!css_read(&v))
++		return false;
++	if (v & CSS_BIT) {
++		v &= ~CSS_BIT;
++		if (!css_write(v) || !css_read(&check) || check != v)
++			return false;
++	}
++	__atomic_store_n(&css_locked, false, __ATOMIC_RELEASE);
++	return true;
++}
++
++static bool css_enable(void)
++{
++	uint16_t v, check;
++	if (css_unsafe() || !css_read(&v) || v != 0x00C3)
++		return false;
++	// Even a failed write may have reached the chip. Never arm on an unexpected baseline.
++	__atomic_store_n(&css_locked, true, __ATOMIC_RELEASE);
++	if (css_write(v | CSS_BIT) && css_read(&check) && check == (v | CSS_BIT))
++		return true;
++	css_restore();
++	return false;
++}
+diff --git a/boards/uv380_family/css_tick.h b/boards/uv380_family/css_tick.h
+new file mode 100644
+index 0000000..e13f804
+--- /dev/null
++++ b/boards/uv380_family/css_tick.h
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Shared with the host test, which supplies the cycle counter and pin.
++static volatile struct {
++	uint32_t stamp;
++	uint8_t samples[64], head, tail;
++	bool active, lost, timed;
++} css;
++
++__attribute__((noinline)) void uvf_css_tick(void);
++void uvf_css_tick(void)
++{
++	if (!css.active || css.lost)
++		return;
++	uint32_t now = DWT->CYCCNT;
++	unsigned elapsed = now - css.stamp;
++	css.stamp = now;
++	uint8_t next = (css.head + 1u) & 63u;
++	// Capture and loss acknowledgment can occur anywhere between ticks.
++	if (next == css.tail || (css.timed && (elapsed > SystemCoreClock / 667u || elapsed < SystemCoreClock / 2000u))) {
++		css.lost = true;
++		return;
++	}
++	css.timed = true;
++	css.samples[css.head] = (GPIOB->IDR >> 1) & 1u;
++	css.head = next;
++}
++
++static int css_level(void)
++{
++	int sample = -1;
++	taskENTER_CRITICAL();
++	if (css.lost) {
++		css.tail = css.head;
++		css.timed = false;
++		css.lost = false;
++		sample = -2;
++	} else if (css.tail != css.head) {
++		sample = css.samples[css.tail];
++		css.tail = (css.tail + 1u) & 63u;
++	}
++	taskEXIT_CRITICAL();
++	return sample;
++}
++
++static void css_start(void)
++{
++	css.head = css.tail = 0;
++	css.lost = css.timed = false;
++	css.active = true;
++}
+diff --git a/boards/uv380_family/radio_uvf.c b/boards/uv380_family/radio_uvf.c
+index fda8269..625a3c5 100644
+--- a/boards/uv380_family/radio_uvf.c
++++ b/boards/uv380_family/radio_uvf.c
+@@ -117,8 +117,16 @@ static struct {
+ static bool monitor_rx_locked;
+ #endif
+ 
++#if defined(UVF_CSS_PIN) && CONFIG_SPECTRUM && CONFIG_SPEC_OBSERVE
++static bool css_unsafe(void);
++#endif
++
+ static bool monitor_tx_blocked(void)
+ {
++#if defined(UVF_CSS_PIN) && CONFIG_SPECTRUM && CONFIG_SPEC_OBSERVE
++	if (css_unsafe())
++		return true;
++#endif
+ #if CONFIG_MONITOR_SCAN
+ 	return __atomic_load_n(&monitor_rx_locked, __ATOMIC_ACQUIRE);
+ #else
+@@ -273,6 +281,112 @@ static bool rf_read(void *ctx, uint8_t reg, uint16_t *val)
+ 	return true;
+ }
+ 
++#if defined(UVF_CSS_PIN) && CONFIG_SPECTRUM && CONFIG_SPEC_OBSERVE
++// Only the radio task transfers registers. No semaphore wait, retry loop or bus recovery here.
++static bool css_read(uint16_t *v)
++{
++	uint8_t b[2];
++	if (!i2c_xfer_once(0x3A, b, false, true))
++		return false;
++	*v = ((uint16_t)b[0] << 8) | b[1];
++	return true;
++}
++
++static bool css_write(uint16_t v)
++{
++	uint8_t b[] = { (uint8_t)(v >> 8), (uint8_t)v };
++	return i2c_xfer_once(0x3A, b, true, true);
++}
++
++#include "css_guard.h"
++
++#include "css_tick.h"
++#if SPEC_RX_SCAN
++#include "rx_probe.h"
++
++static bool probe_write(void *ctx, uint8_t reg, uint16_t v)
++{
++	uint8_t b[] = { (uint8_t)(v >> 8), (uint8_t)v };
++	return probe_write_result(reg, v, i2c_xfer_once(reg, b, true, true));
++}
++
++static bool probe_read(void *ctx, uint8_t reg, uint16_t *v)
++{
++	uint8_t b[2];
++	if (!probe_transfer(reg, i2c_xfer_once(reg, b, false, true)))
++		return false;
++	*v = ((uint16_t)b[0] << 8) | b[1];
++	return true;
++}
++
++static bool rx_probe(const subtone_t *tone, int *match, bool restore, rx_diag_t *diag)
++{
++	*diag = (rx_diag_t){ .detail = RX_LOCK };
++	static const at1846s_bus_t bus = { .write = probe_write, .read = probe_read };
++	if (!i2c_lock || xSemaphoreTake(i2c_lock, 0) != pdTRUE)
++		return false;
++	bool ok = false;
++	if (!css.active && !r.tx_on && !r.dmr_armed && !r.rf_key_pending && !r.afsk && !r.asleep &&
++	    r.mode == RADIO_MODE_FM && r.rf_page == 0 && r.rf.page == 0 && !stm32_hrc_dmr_tx_active() &&
++	    (restore || (r.rf.state == AT1846S_STATE_RX && (tone || !monitor_tx_blocked())))) {
++		const at1846s_bus_t *normal = r.rf.bus;
++		r.rf.bus = &bus;
++		ok = probe_io(&r.rf, tone, match, restore);
++		r.rf.bus = normal;
++		*diag = probe_fault;
++	} else if (r.rf_page != 0 || r.rf.page != 0) {
++		diag->detail = RX_PAGE;
++	}
++	xSemaphoreGive(i2c_lock);
++	return ok;
++}
++
++static bool rx_probe_diag(uint8_t op, uint16_t word, rx_diag_t *diag)
++{
++	*diag = (rx_diag_t){ .detail = RX_LOCK };
++	static const at1846s_bus_t bus = { .write = probe_write, .read = probe_read };
++	if (!i2c_lock || xSemaphoreTake(i2c_lock, 0) != pdTRUE)
++		return false;
++	bool ok = false;
++	if (!css.active && !r.tx_on && !r.dmr_armed && !r.rf_key_pending && !r.afsk && !r.asleep &&
++	    r.mode == RADIO_MODE_FM && r.rf_page == 0 && r.rf.page == 0 && !stm32_hrc_dmr_tx_active() &&
++	    r.rf.state == AT1846S_STATE_RX) {
++		const at1846s_bus_t *normal = r.rf.bus;
++		r.rf.bus = &bus;
++		ok = probe_diag_op(&r.rf, op, word, diag);
++		r.rf.bus = normal;
++	} else if (r.rf_page != 0 || r.rf.page != 0) {
++		diag->detail = RX_PAGE;
++	}
++	xSemaphoreGive(i2c_lock);
++	return ok;
++}
++#endif
++
++static void css_capture(bool on)
++{
++	bool running;
++	taskENTER_CRITICAL();
++	running = css.active;
++	css.active = false;
++	taskEXIT_CRITICAL();
++	if ((!running && !on) || !i2c_lock || xSemaphoreTake(i2c_lock, 0) != pdTRUE)
++		return;
++	if (r.rf_page == 0 && r.rf.page == 0) {
++		if (running) {
++			if (!css_restore())
++				css_restore();
++		} else if (!r.tx_on && !r.dmr_armed && !r.rf_key_pending && !r.afsk && !r.asleep &&
++		           r.mode == RADIO_MODE_FM && !monitor_tx_blocked() && !stm32_hrc_dmr_tx_active() && css_enable()) {
++			taskENTER_CRITICAL();
++			css_start();
++			taskEXIT_CRITICAL();
++		}
++	}
++	xSemaphoreGive(i2c_lock);
++}
++#endif
++
+ static const at1846s_bus_t rf_bus = { .write = rf_write, .read = rf_read, .delay_ms = hal_delay_ms, .ctx = NULL };
+ 
+ // --- HR_C6000 bus: bit-banged config SPI on PE2-PE5 (hardware-dm1701.md 4.2) ---
+@@ -911,6 +1025,10 @@ static void init(void)
+ 	hrc6000_attach(&r.modem, &modem_bus);
+ 	count(hrc6000_power_on_init(&r.modem, DMR_MIC_GAIN));
+ 	count(at1846s_init_finish(&r.rf));
++#if defined(UVF_CSS_PIN) && CONFIG_SPECTRUM && CONFIG_SPEC_OBSERVE
++	GPIO_InitTypeDef pin = { .Pin = GPIO_PIN_1, .Mode = GPIO_MODE_INPUT, .Pull = GPIO_NOPULL };
++	HAL_GPIO_Init(GPIOB, &pin);
++#endif
+ 
+ 	r.mode = RADIO_MODE_FM;
+ 	count(at1846s_set_mode(&r.rf, AT1846S_MODE_FM));
+@@ -918,6 +1036,11 @@ static void init(void)
+ 	audio(false);
+ 	r.diag.c6000_ok = hrc_read(&r.modem, 4, 0x10, &r.diag.c6000_r10);
+ 	stm32_hrc_dmr_init(&r.modem, &dmr_board);
++#if defined(UVF_CSS_PIN) && CONFIG_SPECTRUM && CONFIG_SPEC_OBSERVE
++	uint16_t baseline;
++	if (r.rf_page == 0 && r.rf.page == 0 && css_read(&baseline) && baseline == 0x00C3)
++		__atomic_store_n(&css_locked, false, __ATOMIC_RELEASE);
++#endif
+ 	key_timer_setup();
+ #if CONFIG_DMR
+ 	pa_keyup_init(&keyup_cfg, KEYUP_MAX_AHEAD_US, DAC_MAX);
+@@ -1451,6 +1574,13 @@ static void rx_sleep(bool sleep)
+ #if CONFIG_MONITOR_SCAN
+ // The radio task takes this lock before it hands RX to Frequency Scan. Mask the modem and key timer interrupts
+ // while checking their pending work: a refused take must leave an existing transmission untouched.
++#if defined(UVF_CSS_PIN) && CONFIG_SPECTRUM && CONFIG_SPEC_OBSERVE
++static bool monitor_owned(void)
++{
++	return __atomic_load_n(&monitor_rx_locked, __ATOMIC_ACQUIRE);
++}
++#endif
++
+ static bool monitor_rx_only(bool on)
+ {
+ 	taskENTER_CRITICAL();
+@@ -1495,10 +1625,23 @@ const hal_radio_t uvf_radio = {
+ 	.tx_drive = tx_drive,
+ #if CONFIG_MONITOR_SCAN
+ 	.monitor_rx_only = monitor_rx_only,
++#if defined(UVF_CSS_PIN) && CONFIG_SPECTRUM && CONFIG_SPEC_OBSERVE
++	.monitor_tx_blocked = monitor_owned,
++#else
+ 	.monitor_tx_blocked = monitor_tx_blocked,
+ #endif
++#endif
+ #if CONFIG_SPECTRUM
+ 	.sweep_tune = sweep_tune,
++#if defined(UVF_CSS_PIN) && CONFIG_SPECTRUM && CONFIG_SPEC_OBSERVE
++	.css_capture = css_capture,
++	.css_level = css_level,
++	.css_unsafe = css_unsafe,
++#if SPEC_RX_SCAN
++	.rx_probe = rx_probe,
++	.rx_probe_diag = rx_probe_diag,
++#endif
++#endif
+ #endif
+ };
+ 
+diff --git a/boards/uv380_family/rx_probe.h b/boards/uv380_family/rx_probe.h
+new file mode 100644
+index 0000000..a7a470e
+--- /dev/null
++++ b/boards/uv380_family/rx_probe.h
+@@ -0,0 +1,171 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Included by the board and the bus-model test. Page zero, radio task only.
++#include "rf/subaudio/subaudio.h"
++static const uint8_t probe_regs[] = { 0x4A, 0x4B, 0x4C, 0x4D, 0x5B, 0x4E, 0x3A };
++#define PROBE_N (sizeof probe_regs / sizeof *probe_regs)
++static uint16_t original[PROBE_N];
++static bool saved;
++// The tone driver can continue writing after a bus error. Keep the first failure.
++static rx_diag_t probe_fault;
++
++static bool probe_transfer(uint8_t reg, bool ok)
++{
++	if (!ok && probe_fault.detail == RX_LOCK)
++		probe_fault.detail = reg;
++	return ok;
++}
++
++static bool probe_write_result(uint8_t reg, uint16_t value, bool ok)
++{
++	if (!ok && probe_fault.detail == RX_LOCK) {
++		probe_fault.fault = RX_WORD_WRITE;
++		probe_fault.expected = value;
++	}
++	return probe_transfer(reg, ok);
++}
++
++static bool probe_verify(at1846s_t *rf, bool restoring)
++{
++	bool ok = true;
++	for (unsigned i = 0; i < PROBE_N; i++) {
++		uint8_t reg = probe_regs[i];
++		uint16_t word;
++		bool first = probe_fault.detail == RX_LOCK;
++		bool read_ok = at1846s_read(rf, 0, reg, &word);
++		if (!read_ok || word != rf->cache[0][reg] ||
++		    (restoring && word != original[i])) {
++			rf->valid[0][reg >> 5] &= ~(1u << (reg & 31));
++			if (first) {
++				probe_fault.fault = read_ok ? RX_WORD_MISMATCH : RX_WORD_READ;
++				probe_fault.expected = restoring ? original[i] : rf->cache[0][reg];
++				if (read_ok)
++					probe_fault.actual = word;
++			}
++			probe_transfer(reg, false);
++			ok = false;
++		}
++	}
++	return ok;
++}
++
++static bool probe_io(at1846s_t *rf, const subtone_t *tone, int *match, bool restore)
++{
++	probe_fault = (rx_diag_t){ .detail = RX_LOCK };
++	if (restore) {
++		if (!saved)
++			return false;
++		bool ok = true;
++		for (unsigned i = 0; i < PROBE_N; i++)
++			ok &= at1846s_write_force(rf, 0, probe_regs[i], original[i]);
++		ok &= probe_verify(rf, true);
++		saved = false;
++		if (ok)
++			__atomic_store_n(&probe_locked, false, __ATOMIC_RELEASE);
++		return ok;
++	}
++	if (!tone) {
++		if (css_unsafe())
++			return false;
++		__atomic_store_n(&probe_locked, true, __ATOMIC_RELEASE);
++		for (unsigned i = 0; i < PROBE_N; i++) {
++			uint8_t reg = probe_regs[i];
++			if (!at1846s_read(rf, 0, reg, &original[i])) {
++				probe_fault.fault = RX_WORD_READ;
++				return false;
++			}
++		}
++		// Reject an unstable snapshot before any writes. Seed only these cache entries.
++		for (unsigned i = 0; i < PROBE_N; i++) {
++			uint8_t reg = probe_regs[i];
++			rf->cache[0][reg] = original[i];
++			rf->valid[0][reg >> 5] |= 1u << (reg & 31);
++		}
++		if (!probe_verify(rf, true) || !probe_transfer(0x3A, !(original[PROBE_N - 1] & CSS_BIT)))
++			return false;
++		saved = true;
++		return true;
++	}
++	if (!saved)
++		return false;
++	at1846s_tone_t type = tone->type == TONE_CTCSS ? AT1846S_TONE_CTCSS :
++		tone->type == TONE_DCS ? AT1846S_TONE_DCS :
++		tone->type == TONE_DCS_INV ? AT1846S_TONE_DCS_INV : AT1846S_TONE_NONE;
++	if (!match)
++		return at1846s_set_rx_tone(rf, type, tone->value) && probe_verify(rf, false);
++	uint16_t flags;
++	if (!at1846s_read_flags(rf, &flags))
++		return false;
++	probe_fault.detail = flags;
++	flags &= AT1846S_FLAG_CTCSS2 | AT1846S_FLAG_DCS | AT1846S_FLAG_DCS_INV | AT1846S_FLAG_CTCSS1;
++	*match = !flags ? 0 : type != AT1846S_TONE_NONE && !(flags & (flags - 1u)) &&
++		at1846s_tone_match(flags, type) ? 1 : -1;
++	return true;
++}
++
++// CTCSS/DCS search: the detector compares against the written candidate; the match result comes from 0x1C flags.
++// The 0x4D readback is not used. 0x5B takes the driver's threshold for a CTCSS candidate.
++#define PROBE_DIAG_3A_KEEP	((uint16_t)~0x001Fu)
++#define PROBE_DIAG_3A_SET	0x0008u	// detect CTCSS2
++#define PROBE_DIAG_4E_KEEP	0xF9FFu	// clear TX ctcss/cdcss_sel
++#define PROBE_DCS_KEEP		0x383Fu	// keep bits 13:11 and 5:0 of 0x4E
++#define PROBE_DCS_NORMAL	0x0480u	// TX/RX DCS, 23-bit, normal
++#define PROBE_DCS_INV		0x0580u	// TX/RX DCS, 23-bit, inverted
++#define PROBE_DCS_CODE_MASK	0x07FFu
++
++static bool probe_diag_op(at1846s_t *rf, uint8_t op, uint16_t word, rx_diag_t *out)
++{
++	probe_fault = (rx_diag_t){ .detail = RX_LOCK };
++	*out = probe_fault;
++	if (!saved)
++		return false;
++	if (op == RX_DIAG_PREPARE) {
++		bool ok = at1846s_write_force(rf, 0, 0x4A, 0);
++		ok &= at1846s_write_force(rf, 0, 0x4B, 0);
++		ok &= at1846s_write_force(rf, 0, 0x4C, 0);
++		ok &= at1846s_modify(rf, 0, 0x4E, PROBE_DIAG_4E_KEEP, 0);
++		ok &= at1846s_modify(rf, 0, 0x3A, PROBE_DIAG_3A_KEEP, PROBE_DIAG_3A_SET);
++		ok &= probe_verify(rf, false);
++		*out = probe_fault;
++		if (ok) {
++			out->original = rf->cache[0][0x4D];
++			out->setup_3a = rf->cache[0][0x3A];
++			out->setup_5b = rf->cache[0][0x5B];
++		}
++		return ok;
++	}
++	if (op == RX_DIAG_WRITE) {
++		uint8_t th = at1846s_ctcss_threshold(word);
++		bool ok = at1846s_write_force(rf, 0, 0x4D, word);
++		ok &= at1846s_write_force(rf, 0, 0x5B, (uint16_t)((th << 8) | th));
++		*out = probe_fault;
++		return ok;
++	}
++	if (op == RX_DIAG_DCS) {
++		uint16_t code = word & PROBE_DCS_CODE_MASK;
++		bool inv = (word & RX_DIAG_DCS_INV) != 0;
++		uint32_t golay = subaudio_dcs_word(code), dcs = 0;
++		for (uint8_t i = 0; i < 23u; i++)
++			dcs |= ((golay >> i) & 1u) << (22u - i);
++		bool ok = at1846s_write_force(rf, 0, 0x4A, AT1846S_DCS_TONE_REG);
++		ok &= at1846s_write_force(rf, 0, 0x4D, 0);
++		ok &= at1846s_write_force(rf, 0, 0x4B, (uint16_t)(dcs >> 16));
++		ok &= at1846s_write_force(rf, 0, 0x4C, (uint16_t)(dcs & 0xFFFFu));
++		ok &= at1846s_modify(rf, 0, 0x4E, PROBE_DCS_KEEP, inv ? PROBE_DCS_INV : PROBE_DCS_NORMAL);
++		ok &= at1846s_modify(rf, 0, 0x3A, PROBE_DIAG_3A_KEEP, inv ? 0x0004u : 0x0002u);
++		*out = probe_fault;
++		return ok;
++	}
++	if (op == RX_DIAG_FLAGS) {
++		uint16_t flags;
++		if (!at1846s_read_flags(rf, &flags)) {
++			probe_fault.fault = RX_WORD_READ;
++			*out = probe_fault;
++			return false;
++		}
++		*out = probe_fault;
++		out->flags = flags;
++		return true;
++	}
++	return false;
++}
+diff --git a/core/config.h b/core/config.h
+index 7362c77..8ca9805 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -427,6 +427,10 @@
+ #endif
+ // The GPS status screen: the satellites (NMEA GSV / GSA) on a sky plot and signal bars, the fix's quality, the grid
+ // locator (core/position/nmea_sky.c, core/ui/ui_gps.c). Needs GPS
++#ifndef UVF_RX_SCAN
++#define UVF_RX_SCAN 0
++#endif
++#define SPEC_RX_SCAN (UVF_RX_SCAN && CONFIG_SPECTRUM && CONFIG_SPEC_CONFIRM && CONFIG_SPEC_OBSERVE && !CONFIG_GPS)
+ #ifndef CONFIG_SPEC_OBSERVE
+ #define CONFIG_SPEC_OBSERVE 0
+ #endif
+diff --git a/core/input/input_forward.c b/core/input/input_forward.c
+index 41990e2..6c8da4b 100644
+--- a/core/input/input_forward.c
++++ b/core/input/input_forward.c
+@@ -3,10 +3,17 @@
+ #include "config.h"
+ #include "input/input_forward.h"
+ #include "radio/radio.h"
++#if CONFIG_SPECTRUM
++#include "radio/spectrum.h"
++#endif
+ 
+ void input_forward(const input_event_t *ev, bool ptt_blocked)
+ {
+ 	if (ev->action == ACT_PTT && (ev->gesture == GESTURE_UP || (ev->gesture == GESTURE_DOWN && !ptt_blocked))) {
++#if CONFIG_SPECTRUM
++		if (spectrum_consume_ptt(ev->gesture == GESTURE_DOWN))
++			return;
++#endif
+ 		radio_req_ptt(ev->gesture == GESTURE_DOWN);
+ #if CONFIG_FM_TX_TONES
+ 	} else if (ev->action == ACT_TONE_BURST &&
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index 03f738f..c4bc5ad 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -138,6 +138,10 @@ static bool auto_navigation_enabled;
+ 
+ static bool send(const radio_req_t *req, TickType_t wait)
+ {
++#if CONFIG_SPEC_OBSERVE
++	if (req->type == RREQ_PTT && req->arg && board.radio->css_unsafe && board.radio->css_unsafe())
++		return false;
++#endif
+ #if CONFIG_MONITOR_SCAN
+ 	// A producer that arrives before Stop finishes must not wait behind Stop
+ 	// in the queue and key the restored channel.
+diff --git a/core/radio/spec_observe.h b/core/radio/spec_observe.h
+index 6438904..d32f173 100644
+--- a/core/radio/spec_observe.h
++++ b/core/radio/spec_observe.h
+@@ -47,24 +47,12 @@ static uint16_t names(uint32_t bits)
+ 	return labels;
+ }
+ 
+-static void digital_sample(int x)
++static uint16_t confirm_words(const uint32_t *words, uint16_t *prior, uint8_t *repeats)
+ {
+-	// Six bit-center hypotheses, at 134.4 / 800 = 21 / 125 symbols per sample.
+-	detector.smooth += (x - detector.smooth) / 2;
+-	unsigned phase = (detector.phase + 124u) / 125u;
+-	detector.phase += 126;
+-	for (; phase < 6 && phase * 125u < detector.phase; phase++)
+-		detector.words[phase] = (detector.words[phase] >> 1) | ((uint32_t)(detector.smooth > 0) << 22);
+-	if (detector.phase < 750)
+-		return;
+-	detector.phase -= 750;
+-	if (++detector.bits < 23)
+-		return;
+-	detector.bits = 0;
+ 	uint16_t match = 0;
+ 	unsigned votes = 0;
+ 	for (unsigned i = 0; i < 6; i++) {
+-		uint16_t code = names(detector.words[i]);
++		uint16_t code = names(words[i]);
+ 		if (!code)
+ 			continue;
+ 		if (match && code != match) {
+@@ -76,12 +64,31 @@ static void digital_sample(int x)
+ 	}
+ 	if (votes < 2)
+ 		match = 0;
+-	if (match != detector.prior)
+-		detector.repeats = 0;
+-	detector.prior = match;
+-	if (detector.repeats < 3)
+-		detector.repeats++;
+-	detector.digital = detector.repeats == 3 ? match : 0;
++	if (match != *prior)
++		*repeats = 0;
++	*prior = match;
++	if (*repeats < 3)
++		(*repeats)++;
++	return *repeats == 3 ? match : 0;
++}
++
++#include "radio/spec_wave.h"
++
++static void digital_sample(int x)
++{
++	// Six bit-center hypotheses, at 134.4 / 800 = 21 / 125 symbols per sample.
++	detector.smooth += (x - detector.smooth) / 2;
++	unsigned phase = (detector.phase + 124u) / 125u;
++	detector.phase += 126;
++	for (; phase < 6 && phase * 125u < detector.phase; phase++)
++		detector.words[phase] = (detector.words[phase] >> 1) | ((uint32_t)(detector.smooth > 0) << 22);
++	if (detector.phase < 750)
++		return;
++	detector.phase -= 750;
++	if (++detector.bits < 23)
++		return;
++	detector.bits = 0;
++	detector.digital = confirm_words(detector.words, &detector.prior, &detector.repeats);
+ }
+ 
+ static void tone_sample(int x)
+@@ -126,8 +133,14 @@ static void tone_sample(int x)
+ static void observe(bool on)
+ {
+ 	audio_mux_observe(on);
++	if (board.radio->css_capture)
++		board.radio->css_capture(on);
++	memset(&wave, 0, sizeof wave);
+ 	memset(&detector, 0, sizeof detector);
+ 	st.sub_id = 0;
++	st.gpio_edges = SPEC_GPIO_NONE;
++	st.losses = 0;
++	st.pcm = on ? SPEC_PCM_NONE : SPEC_PCM_OFF;
+ }
+ 
+ static void poll_tones(void)
+@@ -135,6 +148,8 @@ static void poll_tones(void)
+ 	int16_t x;
+ 	int result;
+ 	while ((result = audio_mux_observation(&x)) > 0) {
++		if (st.pcm == SPEC_PCM_NONE)
++			st.pcm = SPEC_PCM_QUIET;
+ 		if (detector.warm < 32) {
+ 			detector.warm++;
+ 			continue;
+@@ -143,16 +158,25 @@ static void poll_tones(void)
+ 		int ac = (int)x - (detector.dc >> 6);
+ 		if (ac > -16 && ac < 16) {
+ 			if (++detector.quiet >= 32) {
++				st.pcm = SPEC_PCM_QUIET;
+ 				memset(&detector, 0, sizeof detector);
+ 				continue;
+ 			}
+ 		} else {
++			st.pcm = SPEC_PCM_ACTIVE;
+ 			detector.quiet = 0;
+ 		}
+ 		digital_sample(ac);
+ 		tone_sample(ac);
+ 	}
+-	if (result < 0)
++	if (result < 0) {
++		// An absent stream reports a timeout on every poll. Count only the transition.
++		if (st.pcm != SPEC_PCM_NONE && st.losses < UINT8_MAX)
++			st.losses++;
++		st.pcm = SPEC_PCM_NONE;
+ 		memset(&detector, 0, sizeof detector);
+-	st.sub_id = detector.ct ? (detector.digital ? 0 : detector.ct) : (uint32_t)detector.digital << 16;
++	}
++	uint32_t pcm = detector.ct ? (detector.digital ? 0 : detector.ct) : (uint32_t)detector.digital << 16;
++	uint32_t pin = wave_poll();
++	st.sub_id = pin && pcm && pin != pcm ? 0 : pin ? pin : pcm;
+ }
+diff --git a/core/radio/spec_probe.h b/core/radio/spec_probe.h
+new file mode 100644
+index 0000000..596effe
+--- /dev/null
++++ b/core/radio/spec_probe.h
+@@ -0,0 +1,360 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Included by spectrum.c. UI requests are serialized separately from radio-task I/O.
++#define PROBE_SETTLE_MS		300u
++#define PROBE_DCS_SETTLE_MS	350u
++#define PROBE_CONFIRM_MS	100u
++#define PROBE_EDGE_STEP		10u	// 0.1 Hz in Hz x 100 units
++#define PROBE_EDGE_MARGIN	3000u	// 30 Hz search margin around the matching tones
++#define PROBE_LO_WORD		3500u
++#define PROBE_HI_WORD		29500u
++#define PROBE_FLAG_CTCSS2	0x0100u	// 0x1C bit 8: rx CTCSS2 match
++#define PROBE_FLAG_DCS		0x0080u	// 0x1C bit 7: rx DCS positive match
++#define PROBE_FLAG_DCS_INV	0x0040u	// 0x1C bit 6: rx DCS negative match
++enum { M_SCAN, M_REF_LOW, M_REF_HIGH, M_VERIFY, M_DCS };
++static struct {
++	uint32_t since;
++	volatile bool requested, active;
++	uint8_t mode, step, stage;
++	rx_diag_t diag;
++	uint8_t index, matches;
++	uint64_t mask;
++	uint16_t candidate, lo, hi, mid, lower_edge, upper_edge, verify_word, found, center;
++	uint8_t found_type;
++} probe;
++
++bool spectrum_probe(bool start)
++{
++	taskENTER_CRITICAL();
++	bool ok;
++	if (start) {
++		ok = board.radio->rx_probe && board.radio->rx_probe_diag && st.running &&
++			seen_seq == pending_seq && st.listen_hz && !hear_req_hz &&
++			!probe.requested && !probe.active && st.pcm != SPEC_PCM_OFF;
++		if (ok) {
++			probe.requested = true;
++			st.result = PROBE_IDLE;
++		}
++	} else {
++		ok = probe.requested || probe.active || st.result == PROBE_DONE;
++		if (ok && !probe.requested && !probe.active)
++			st.result = PROBE_IDLE;
++		if (ok)
++			probe.requested = false;
++	}
++	taskEXIT_CRITICAL();
++	return ok;
++}
++
++static bool probe_save_call(void)
++{
++	rx_diag_t diag;
++	bool ok = board.radio->rx_probe(NULL, NULL, false, &diag);
++	if (!ok) {
++		probe.stage = RX_SAVE;
++		probe.diag = diag;
++	}
++	return ok;
++}
++
++static bool probe_restore_call(void)
++{
++	rx_diag_t diag;
++	bool ok = board.radio->rx_probe(NULL, NULL, true, &diag);
++	if (!ok) {
++		probe.stage = RX_RESTORE;
++		probe.diag = diag;
++	}
++	return ok;
++}
++
++static bool probe_diag_call(uint8_t stage, uint8_t op, uint16_t word, rx_diag_t *out)
++{
++	bool ok = board.radio->rx_probe_diag(op, word, out);
++	if (!ok) {
++		probe.stage = stage;
++		probe.diag = *out;
++	}
++	return ok;
++}
++
++static bool probe_read_match(bool *match)
++{
++	rx_diag_t d;
++	if (!probe_diag_call(RX_READ, RX_DIAG_FLAGS, 0, &d))
++		return false;
++	uint16_t flag = PROBE_FLAG_CTCSS2;
++	if (probe.mode == M_DCS)
++		flag = (probe.candidate & RX_DIAG_DCS_INV) ? PROBE_FLAG_DCS_INV : PROBE_FLAG_DCS;
++	*match = (d.flags & flag) != 0;
++	return true;
++}
++
++static void probe_stop(unsigned result, bool resume)
++{
++	if (probe.active && !probe_restore_call())
++		result = PROBE_ERROR;
++	taskENTER_CRITICAL();
++	if (!probe.requested && result != PROBE_ERROR)
++		result = PROBE_IDLE;
++	probe.requested = probe.active = false;
++	if (result == PROBE_ERROR) {
++		st.stage = probe.stage;
++		st.detail = probe.diag.detail;
++		st.fault = probe.diag.fault;
++		st.expected = probe.diag.expected;
++		st.actual = probe.diag.actual;
++	}
++	st.tx_blocked = board.radio->css_unsafe();
++	st.result = result;
++	taskEXIT_CRITICAL();
++	if (resume && !board.radio->css_unsafe())
++		observe(true);
++}
++
++static void probe_finish(bool has_tone, uint8_t type, uint16_t found, uint16_t center)
++{
++	taskENTER_CRITICAL();
++	st.has_tone = has_tone;
++	st.found_type = type;
++	st.found = found;
++	st.center = center;
++	taskEXIT_CRITICAL();
++	probe_stop(PROBE_DONE, true);
++}
++
++static unsigned probe_nearest(uint32_t word, bool masked_only)
++{
++	unsigned best = 0;
++	uint32_t best_d = UINT32_MAX;
++	for (unsigned i = 0; i < TONES_CTCSS_COUNT; i++) {
++		if (masked_only && !(probe.mask & (1ull << i)))
++			continue;
++		uint32_t w = (uint32_t)tones_ctcss[i] * 10u;
++		uint32_t d = w > word ? w - word : word - w;
++		if (d < best_d) {
++			best_d = d;
++			best = i;
++		}
++	}
++	return best;
++}
++
++static void probe_handle(bool match)
++{
++	if (probe.mode == M_DCS) {
++		if (match) {
++			bool inv = (probe.candidate & RX_DIAG_DCS_INV) != 0;
++			probe_finish(true, inv ? TONE_DCS_INV : TONE_DCS,
++				     (uint16_t)(probe.candidate & 0x07FFu), 0);
++			return;
++		}
++		probe.index++;
++		if (probe.index < 2u * TONES_DCS_COUNT) {
++			taskENTER_CRITICAL();
++			st.index = probe.index;
++			taskEXIT_CRITICAL();
++			probe.step = 0;
++			return;
++		}
++		probe_finish(false, TONE_NONE, 0, 0);
++		return;
++	}
++	if (probe.mode == M_SCAN) {
++		if (match) {
++			probe.mask |= 1ull << probe.index;
++			probe.matches++;
++		}
++		probe.index++;
++		if (probe.index < TONES_CTCSS_COUNT) {
++			taskENTER_CRITICAL();
++			st.index = probe.index;
++			st.matches = probe.matches;
++			taskEXIT_CRITICAL();
++			probe.step = 0;
++			return;
++		}
++		if (!probe.matches) {
++			probe.mode = M_DCS;
++			probe.index = 0;
++			probe.matches = 0;
++			probe.mask = 0;
++			probe.candidate = 0;
++			probe.step = 0;
++			taskENTER_CRITICAL();
++			st.phase = 5;
++			st.index = 0;
++			st.matches = 0;
++			st.candidate = 0;
++			st.has_tone = false;
++			taskEXIT_CRITICAL();
++			return;
++		}
++		unsigned first = 0, last = TONES_CTCSS_COUNT - 1u;
++		while (!(probe.mask & (1ull << first)))
++			first++;
++		while (!(probe.mask & (1ull << last)))
++			last--;
++		uint16_t first_word = (uint16_t)(tones_ctcss[first] * 10u);
++		probe.lo = first_word > PROBE_LO_WORD + PROBE_EDGE_MARGIN ?
++			(uint16_t)(first_word - PROBE_EDGE_MARGIN) : PROBE_LO_WORD;
++		probe.hi = first_word;
++		probe.mid = (uint16_t)((probe.lo + probe.hi) / 2u);
++		probe.mode = M_REF_LOW;
++		probe.step = 0;
++		taskENTER_CRITICAL();
++		st.phase = 2;
++		st.index = (uint8_t)first;
++		taskEXIT_CRITICAL();
++		return;
++	}
++	if (probe.mode == M_REF_LOW) {
++		if (match)
++			probe.hi = probe.mid;
++		else
++			probe.lo = probe.mid;
++		if ((int)probe.hi - (int)probe.lo > (int)PROBE_EDGE_STEP) {
++			probe.mid = (uint16_t)((probe.lo + probe.hi) / 2u);
++			probe.step = 0;
++			return;
++		}
++		probe.lower_edge = probe.hi;
++		unsigned last = TONES_CTCSS_COUNT - 1u;
++		while (!(probe.mask & (1ull << last)))
++			last--;
++		uint16_t last_word = (uint16_t)(tones_ctcss[last] * 10u);
++		probe.lo = last_word;
++		probe.hi = last_word + PROBE_EDGE_MARGIN < PROBE_HI_WORD ?
++			(uint16_t)(last_word + PROBE_EDGE_MARGIN) : PROBE_HI_WORD;
++		if (probe.hi <= probe.lo)
++			probe.hi = (uint16_t)(probe.lo + PROBE_EDGE_STEP);
++		probe.mid = (uint16_t)((probe.lo + probe.hi) / 2u);
++		probe.mode = M_REF_HIGH;
++		probe.step = 0;
++		taskENTER_CRITICAL();
++		st.phase = 3;
++		taskEXIT_CRITICAL();
++		return;
++	}
++	if (probe.mode == M_REF_HIGH) {
++		if (match)
++			probe.lo = probe.mid;
++		else
++			probe.hi = probe.mid;
++		if ((int)probe.hi - (int)probe.lo > (int)PROBE_EDGE_STEP) {
++			probe.mid = (uint16_t)((probe.lo + probe.hi) / 2u);
++			probe.step = 0;
++			return;
++		}
++		probe.upper_edge = probe.lo;
++		uint32_t center_word = ((uint32_t)probe.lower_edge + probe.upper_edge + 1u) / 2u;
++		probe.center = (uint16_t)((center_word + 5u) / 10u);
++		unsigned best = probe_nearest(center_word, false);
++		probe.found = tones_ctcss[best];
++		probe.verify_word = (uint16_t)(probe.found * 10u);
++		probe.mode = M_VERIFY;
++		probe.step = 0;
++		taskENTER_CRITICAL();
++		st.phase = 4;
++		st.found = probe.found;
++		st.center = probe.center;
++		taskEXIT_CRITICAL();
++		return;
++	}
++	if (match) {
++		probe_finish(true, TONE_CTCSS, probe.found, probe.center);
++		return;
++	}
++	unsigned best = probe_nearest((uint32_t)probe.center * 10u, true);
++	probe_finish(true, TONE_CTCSS, tones_ctcss[best], probe.center);
++}
++
++static void probe_step(uint32_t now, bool audible)
++{
++	if (!audible) {
++		if (probe.active || probe.requested)
++			probe_stop(PROBE_IDLE, false);
++		return;
++	}
++	if (!probe.active) {
++		observe(false);
++		if (!probe_save_call()) {
++			probe_stop(PROBE_ERROR, true);
++			return;
++		}
++		probe.active = true;
++		probe.mode = M_SCAN;
++		probe.step = 0;
++		probe.index = 0;
++		probe.matches = 0;
++		probe.mask = 0;
++		probe.candidate = 0;
++		probe.found = 0;
++		probe.center = 0;
++		probe.found_type = TONE_NONE;
++		rx_diag_t d;
++		if (!probe_diag_call(RX_PREP, RX_DIAG_PREPARE, 0, &d))
++			goto error;
++		taskENTER_CRITICAL();
++		st.phase = 0;
++		st.index = 0;
++		st.matches = 0;
++		st.candidate = 0;
++		st.found = 0;
++		st.center = 0;
++		st.found_type = TONE_NONE;
++		st.has_tone = false;
++		st.result = PROBE_RUN;
++		taskEXIT_CRITICAL();
++		return;
++	}
++	if (probe.step == 0) {
++		uint16_t word;
++		uint8_t op = RX_DIAG_WRITE;
++		if (probe.mode == M_SCAN)
++			word = (uint16_t)(tones_ctcss[probe.index] * 10u);
++		else if (probe.mode == M_DCS) {
++			unsigned code_i = probe.index / 2u;
++			bool inv = (probe.index & 1u) != 0;
++			word = (uint16_t)(tones_dcs[code_i] | (inv ? RX_DIAG_DCS_INV : 0));
++			op = RX_DIAG_DCS;
++		} else if (probe.mode == M_VERIFY)
++			word = probe.verify_word;
++		else
++			word = probe.mid;
++		rx_diag_t d;
++		if (!probe_diag_call(RX_WRITE, op, word, &d))
++			goto error;
++		probe.candidate = word;
++		taskENTER_CRITICAL();
++		st.candidate = word;
++		taskEXIT_CRITICAL();
++		probe.since = now;
++		probe.step = 1;
++		return;
++	}
++	if (probe.step == 1) {
++		uint32_t settle = probe.mode == M_DCS ? PROBE_DCS_SETTLE_MS : PROBE_SETTLE_MS;
++		if (now - probe.since < settle)
++			return;
++		bool match;
++		if (!probe_read_match(&match))
++			goto error;
++		if (match) {
++			probe.since = now;
++			probe.step = 2;
++			return;
++		}
++		probe_handle(false);
++		return;
++	}
++	if (now - probe.since < PROBE_CONFIRM_MS)
++		return;
++	bool match;
++	if (!probe_read_match(&match))
++		goto error;
++	probe_handle(match);
++	return;
++error:
++	probe_stop(PROBE_ERROR, true);
++}
+diff --git a/core/radio/spec_wave.h b/core/radio/spec_wave.h
+new file mode 100644
+index 0000000..b0719db
+--- /dev/null
++++ b/core/radio/spec_wave.h
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// One sample per millisecond. Bound the phase of every transition, not just the edge count.
++static struct {
++	uint32_t words[6];
++	uint16_t phase, digital, prior, ct, age, edges, previous, first, last;
++	uint8_t bits, repeats, level;
++	bool bad;
++} wave;
++
++static void wave_edge(unsigned level)
++{
++	if (!wave.age)
++		wave.level = level;
++	if (level != wave.level) {
++		wave.level = level;
++		if (!wave.edges) {
++			wave.first = wave.age;
++		} else if (wave.previous) {
++			int error = (wave.age - wave.first) * wave.previous - 5000 * wave.edges;
++			if (error < -3100 || error > 3100)
++				wave.bad = true;
++		}
++		wave.edges++;
++		wave.last = wave.age;
++	}
++	if (++wave.age < 500)
++		return;
++	st.gpio_edges = wave.edges ? (int)wave.edges : wave.level ? SPEC_GPIO_HIGH : SPEC_GPIO_LOW;
++	// Use the span between observed edges, excluding both partial half cycles.
++	uint16_t candidate = 0;
++	for (unsigned i = 0; i < TONES_CTCSS_COUNT; i++) {
++		int delta = (wave.last - wave.first) * tones_ctcss[i] - ((int)wave.edges - 1) * 5000;
++		if (wave.edges > 60 && delta > -3000 && delta < 3000) {
++			if (candidate) {
++				candidate = 0;
++				break;
++			}
++			candidate = tones_ctcss[i];
++		}
++	}
++	wave.ct = !wave.bad && candidate == wave.previous ? candidate : 0;
++	wave.previous = candidate;
++	wave.bad = false;
++	wave.edges = wave.age = 0;
++}
++
++static void wave_sample(unsigned level)
++{
++	wave_edge(level);
++	// 134.4 / 1000 = 84 / 625. Each phase takes exactly one level per bit.
++	unsigned phase = (wave.phase + 624u) / 625u;
++	wave.phase += 504;
++	if (phase < 6 && phase * 625u < wave.phase)
++		wave.words[phase] = (wave.words[phase] >> 1) | (level << 22);
++	if (wave.phase < 3750)
++		return;
++	wave.phase -= 3750;
++	if (++wave.bits == 23) {
++		wave.bits = 0;
++		wave.digital = confirm_words(wave.words, &wave.prior, &wave.repeats);
++	}
++}
++
++static uint32_t wave_poll(void)
++{
++	if (!board.radio->css_level)
++		return 0;
++	for (unsigned n = 0; n < 64; n++) {
++		int level = board.radio->css_level();
++		if (level < 0) {
++			if (level < -1) {
++				memset(&wave, 0, sizeof wave);
++				st.gpio_edges = SPEC_GPIO_NONE;
++				if (st.losses < UINT8_MAX)
++					st.losses++;
++			}
++			break;
++		}
++		if (st.gpio_edges == SPEC_GPIO_NONE)
++			st.gpio_edges = SPEC_GPIO_WAIT;
++		wave_sample((unsigned)level);
++	}
++	return wave.ct ? (wave.digital ? 0 : wave.ct) : (uint32_t)wave.digital << 16;
++}
+diff --git a/core/radio/spectrum.c b/core/radio/spectrum.c
+index 130e7e7..01dbc7a 100644
+--- a/core/radio/spectrum.c
++++ b/core/radio/spectrum.c
+@@ -13,6 +13,30 @@
+ #define SPEC_HYST_DB	3
+ #define BAN_MARGIN_HZ	12500u
+ 
++static bool screen_owned, receiver_owned, ptt_consumed;
++
++void spectrum_screen(bool active)
++{
++	__atomic_store_n(&screen_owned, active, __ATOMIC_RELEASE);
++}
++
++// Input task, before posting to either queue. Never synthesize a press on giveback.
++bool spectrum_consume_ptt(bool down)
++{
++	if (!down) {
++		ptt_consumed = false;
++		return false;
++	}
++	if (__atomic_load_n(&screen_owned, __ATOMIC_ACQUIRE)
++	    || __atomic_load_n(&receiver_owned, __ATOMIC_ACQUIRE)
++#if CONFIG_SPEC_OBSERVE
++	    || (board.radio->css_unsafe && board.radio->css_unsafe())
++#endif
++	    )
++		ptt_consumed = true;
++	return ptt_consumed;
++}
++
+ static spec_cfg_t pending, cfg;
+ static volatile uint32_t pending_seq;
+ static uint32_t seen_seq;
+@@ -106,6 +130,9 @@ void spectrum_get(spec_state_t *s, uint8_t *out, uint16_t n)
+ 		s->listen_hz = 0;
+ #if CONFIG_SPEC_OBSERVE
+ 		s->sub_id = 0;
++#if SPEC_RX_SCAN
++	s->result = PROBE_IDLE;
++#endif
+ #endif
+ 		s->pos = 0;
+ 		memset(out, SPEC_LVL_NONE, n);
+@@ -248,12 +275,22 @@ static void clear_band(void)
+ 	taskEXIT_CRITICAL();
+ }
+ 
++#if SPEC_RX_SCAN
++#include "radio/spec_probe.h"
++#endif
++
+ static void listen_end(void)
+ {
++#if SPEC_RX_SCAN
++	probe_stop(PROBE_IDLE, false);
++#endif
+ #if CONFIG_SPEC_OBSERVE
+ 	observe(false);
+ #endif
+ 	clear_band();
++#if SPEC_RX_SCAN
++	probe.requested = false;
++#endif
+ 	if (!auto_muted)
+ 		speaker(false);
+ 	auto_muted = false;
+@@ -409,6 +446,7 @@ static void restart(void)
+ 
+ void spectrum_begin(uint32_t now_ms)
+ {
++	__atomic_store_n(&receiver_owned, true, __ATOMIC_RELEASE);
+ 	(void)now_ms;
+ 	cur_bw = 0xFF;
+ 	st.sweeps = 0;
+@@ -434,6 +472,7 @@ void spectrum_end(void)
+ 	if (st.listen_hz != 0)
+ 		listen_end();
+ 	st.running = false;
++	__atomic_store_n(&receiver_owned, false, __ATOMIC_RELEASE);
+ 	cur_bw = 0xFF;
+ }
+ 
+@@ -516,6 +555,17 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		taskENTER_CRITICAL();
+ 		bool stop = skip_req || blacklisted(playing);
+ 		taskEXIT_CRITICAL();
++
++#if SPEC_RX_SCAN
++		if (!stop && probe.requested && !auto_muted) {
++			probe_step(now_ms, audible);
++			return SPEC_LISTEN_POLL_MS;
++		}
++		if (!stop && (probe.active || probe.requested))
++			probe_stop(PROBE_IDLE, !auto_muted);
++		if (!audible && st.result == PROBE_DONE)
++			st.result = PROBE_IDLE;
++#endif
+ 		if (stop || (!audible && now_ms - loud_ms >= cfg.hold_ms)) {
+ 			listen_end();
+ 			return advance(now_ms);
+diff --git a/core/radio/spectrum.h b/core/radio/spectrum.h
+index dc643f7..55cc0a4 100644
+--- a/core/radio/spectrum.h
++++ b/core/radio/spectrum.h
+@@ -15,6 +15,14 @@
+ #include <stdint.h>
+ #include <stdbool.h>
+ 
++#if SPEC_RX_SCAN
++bool spectrum_probe(bool start);
++enum { PROBE_IDLE, PROBE_RUN, PROBE_DONE, PROBE_ERROR };
++enum { RX_SAVE, RX_PREP, RX_WRITE, RX_READ, RX_RESTORE };
++#endif
++void spectrum_screen(bool active);
++bool spectrum_consume_ptt(bool down);
++
+ #define SPEC_POINTS_MAX		160	// one point per column on a 160 px panel
+ #define SPEC_BL_MAX		16	// blacklisted frequencies
+ #define SPEC_LVL_NONE		0u	// a level not read: out of band, or not swept yet
+@@ -34,11 +42,27 @@ typedef struct {
+ 	uint16_t hold_ms;	// listen on this long after the signal drops under the threshold
+ } spec_cfg_t;
+ 
++#if CONFIG_SPEC_OBSERVE
++enum { SPEC_PCM_OFF, SPEC_PCM_NONE, SPEC_PCM_QUIET, SPEC_PCM_ACTIVE };
++enum { SPEC_GPIO_NONE = -1, SPEC_GPIO_WAIT = -2, SPEC_GPIO_LOW = -3, SPEC_GPIO_HIGH = -4 };
++#endif
++
+ typedef struct {
+ 	uint32_t sweeps;	// sweeps completed since the screen took the receiver
+ #if CONFIG_SPEC_OBSERVE
+ 	// Audible automatic FM only: CTCSS tenths of Hz or one-based normal/inverse DCS indices in bytes 2/3.
+ 	uint32_t sub_id;
++#if SPEC_RX_SCAN
++	uint8_t result, stage, phase;
++	uint16_t detail, expected, actual;
++	uint8_t fault;
++	bool tx_blocked;
++	uint8_t index, matches, found_type;
++	uint16_t candidate, found, center;
++	bool has_tone;
++#endif
++	int16_t gpio_edges; // -1: no samples, -2: filling, -3/-4: low/high, positive: transitions per 500 ms
++	uint8_t pcm, losses; // Zero PCM state releases the diagnostic row.
+ #endif
+ 	uint16_t pos;		// the point being read now
+ 	uint32_t listen_hz;	// the frequency played now, 0 = sweeping
+diff --git a/core/ui/ui_spectrum.c b/core/ui/ui_spectrum.c
+index 5f59b74..7e3d69d 100644
+--- a/core/ui/ui_spectrum.c
++++ b/core/ui/ui_spectrum.c
+@@ -7,6 +7,7 @@
+ //   1 / 7         step up / down          2 / 8       points up / down (keep start and nearest marker)
+ //   3 / 9         next / previous preset  4           speed (the settle time per point)
+ //   5             start then optional end (MHz, * decimal, OK or # accepts; empty OK or Back skips end)
++//   long 7        CTCSS/DCS search on automatic FM playback; Back cancels/exits
+ //   6             filter 12.5 / 25 kHz    0           listen on / off (stop and play over the threshold)
+ //   * / #         threshold up / down     OK, PTT     to the VFO on the frequency played, else the marker
+ //   long OK       marker to the peak      SK1 (held)  hear the marker's frequency, the knob moving it
+@@ -263,9 +264,15 @@ bool ui_spectrum_tick(void)
+ 	}
+ #endif
+ 	// STOP may still own RX when the screen returns. Retry until the sweep acknowledges.
++#if CONFIG_SPEC_OBSERVE
++	bool had_row = ss.pcm != SPEC_PCM_OFF;
++#endif
+ 	spectrum_get(&ss, lvl, points());
+ #if CONFIG_SPEC_CONFIRM
+ 	bool changed = catch_peak();
++#if CONFIG_SPEC_OBSERVE
++	changed |= had_row && !ss.pcm;
++#endif
+ #endif
+ 	if (!ss.running) {
+ 		held = radio_req_spectrum(true, 0) || held;
+@@ -312,6 +319,20 @@ static void draw_header(void)
+ 	gfx_text(&font_5x8, W - gfx_text_width(&font_5x8, tag), 0, tag, ss.listen_hz != 0 ? ui_col.rx : ui_col.dim);
+ }
+ 
++#if SPEC_RX_SCAN
++static bool probe_diff_error(void)
++{
++	return ss.result == PROBE_ERROR && ss.fault == RX_WORD_MISMATCH &&
++		ss.detail != RX_LOCK && ss.detail != RX_PAGE;
++}
++
++static const char *probe_fault_name(uint8_t fault)
++{
++	return fault == RX_WORD_WRITE ? " WR" : fault == RX_WORD_READ ? " RD" :
++		fault == RX_WORD_MISMATCH ? " DF" : "";
++}
++#endif
++
+ static void draw_info(void)
+ {
+ 	char buf[40];
+@@ -322,7 +343,23 @@ static void draw_info(void)
+ 		return;
+ 	}
+ #if CONFIG_SPEC_OBSERVE
+-	if (ss.sub_id && ss.listen_hz == target_hz() && !hearing && !entering) {
++#if SPEC_RX_SCAN
++	if (held && ss.running && ss.listen_hz && ss.result == PROBE_ERROR && !hearing && !entering) {
++		static const char *const stages[] = { "SAVE ", "PREP ", "WRITE ", "READ ", "RESTORE " };
++		sb_str(&b, "ERR ");
++		sb_str(&b, stages[ss.stage]);
++		if (ss.detail == RX_LOCK || ss.detail == RX_PAGE) {
++			sb_str(&b, ss.detail == RX_LOCK ? "LOCK" : "PAGE");
++		} else {
++			sb_hex(&b, ss.detail, 2);
++			sb_str(&b, probe_fault_name(ss.fault));
++		}
++		sb_str(&b, ss.tx_blocked ? " TX:LOCK" : " TX:FREE");
++		gfx_text(&font_5x8, 0, Y_INFO, buf, ui_col.warn);
++		return;
++	}
++#endif
++	if (held && ss.running && ss.sub_id && ss.listen_hz && ss.listen_hz == target_hz() && !hearing && !entering) {
+ 		if (ss.sub_id <= UINT16_MAX) {
+ 			sb_tone(&b, &(subtone_t){ TONE_CTCSS, (uint16_t)ss.sub_id });
+ 			sb_str(&b, " Hz");
+@@ -423,10 +460,37 @@ static void draw_graph(void)
+ 
+ static void draw_scale(void)
+ {
+-	char buf[16];
++	char buf[28];
+ 	sbuf_t b;
+ 	gfx_fill(0, Y_SCALE, W, 8, ui_col.bg);
++#if SPEC_RX_SCAN
++	if (held && ss.running && ss.listen_hz && !hearing && !entering && !ui_st.toast && probe_diff_error()) {
++		sb_init(&b, buf, sizeof buf);
++		sb_str(&b, "EXP:");
++		sb_hex(&b, ss.expected, 4);
++		sb_str(&b, " ACT:");
++		sb_hex(&b, ss.actual, 4);
++		gfx_text(&font_5x8, 0, Y_SCALE, buf, ui_col.warn);
++		return;
++	}
++#endif
+ 	sb_init(&b, buf, sizeof buf);
++#if CONFIG_SPEC_OBSERVE
++	if (held && ss.running && ss.listen_hz && ss.pcm && !hearing && !entering) {
++		sb_str(&b, "GPIO:");
++		if (ss.gpio_edges > 0)
++			sb_u32(&b, ss.gpio_edges, 1);
++		else
++			sb_chr(&b, ss.gpio_edges == SPEC_GPIO_HIGH ? 'H' : ss.gpio_edges == SPEC_GPIO_LOW ? 'L' :
++				ss.gpio_edges == SPEC_GPIO_WAIT ? '.' : '-');
++		sb_str(&b, " PCM:");
++		sb_chr(&b, ss.pcm == SPEC_PCM_ACTIVE ? '+' : ss.pcm == SPEC_PCM_QUIET ? '0' : '-');
++		sb_str(&b, " ERR:");
++		sb_u32(&b, ss.losses, 1);
++		gfx_text(&font_5x8, 0, Y_SCALE, buf, C_CYAN);
++		return;
++	}
++#endif
+ 	sb_mhz(&b, start_hz(), 3);
+ 	gfx_text(&font_5x8, 0, Y_SCALE, buf, ui_col.dim);
+ 	sb_init(&b, buf, sizeof buf);
+@@ -458,8 +522,104 @@ static void draw_waterfall(void)
+ 	}
+ }
+ 
++#if SPEC_RX_SCAN
++static void probe_tone(sbuf_t *b, uint8_t type, uint16_t value)
++{
++	sb_tone(b, &(subtone_t){ type, value });
++}
++
++static void probe_candidate(sbuf_t *b)
++{
++	if (ss.phase == 5) {
++		uint16_t code = ss.candidate & 0x07FFu;
++		probe_tone(b, (ss.candidate & RX_DIAG_DCS_INV) ? TONE_DCS_INV : TONE_DCS, code);
++	} else {
++		probe_tone(b, TONE_CTCSS, (uint16_t)((ss.candidate + 5u) / 10u));
++	}
++}
++
++static void draw_probe_diag(void)
++{
++	char buf[32];
++	sbuf_t b;
++	gfx_clear(ui_col.bg);
++	const char *title;
++	if (ss.result == PROBE_RUN)
++		title = ss.phase == 5 ? "DCS search" : "CTCSS search";
++	else if (ss.has_tone)
++		title = ss.found_type == TONE_CTCSS ? "CTCSS search" : "DCS search";
++	else
++		title = "CTCSS/DCS search";
++	gfx_text(&font_5x8, 0, 0, title, C_CYAN);
++	sb_init(&b, buf, sizeof buf);
++	if (ss.result == PROBE_RUN) {
++		if (ss.phase == 5) {
++			sb_str(&b, "DCS ");
++			sb_u32(&b, ss.index + 1u, 1);
++			sb_str(&b, "/208 ");
++			probe_candidate(&b);
++		} else {
++			if (ss.phase == 2)
++				sb_str(&b, "Refine low ");
++			else if (ss.phase == 3)
++				sb_str(&b, "Refine high ");
++			else if (ss.phase == 4)
++				sb_str(&b, "Verify ");
++			else {
++				sb_str(&b, "Scan ");
++				sb_u32(&b, ss.index + 1u, 1);
++				sb_str(&b, "/50 ");
++			}
++			probe_candidate(&b);
++		}
++		gfx_text(&font_5x8, 0, 12, buf, ui_col.fg);
++		sb_init(&b, buf, sizeof buf);
++		if (ss.phase == 5) {
++			sb_str(&b, "208 candidates");
++		} else {
++			sb_str(&b, ss.matches ? "matches " : "waiting");
++			if (ss.matches)
++				sb_u32(&b, ss.matches, 1);
++		}
++		gfx_text(&font_5x8, 0, 24, buf, ui_col.dim);
++		sb_init(&b, buf, sizeof buf);
++		sb_str(&b, "Back=cancel");
++		gfx_text(&font_5x8, 0, 44, buf, ui_col.dim);
++		return;
++	}
++	if (ss.has_tone) {
++		sb_str(&b, "Found ");
++		probe_tone(&b, ss.found_type, ss.found);
++		if (ss.found_type == TONE_CTCSS)
++			sb_str(&b, " Hz");
++		gfx_text(&font_5x8, 0, 12, buf, C_CYAN);
++		sb_init(&b, buf, sizeof buf);
++		if (ss.found_type == TONE_CTCSS) {
++			sb_str(&b, "center ");
++			probe_tone(&b, TONE_CTCSS, ss.center);
++			sb_str(&b, " Hz");
++		} else {
++			sb_str(&b, "DCS code");
++		}
++		gfx_text(&font_5x8, 0, 24, buf, ui_col.dim);
++	} else {
++		gfx_text(&font_5x8, 0, 12, "No sub-audio tone", ui_col.warn);
++		gfx_text(&font_5x8, 0, 24, "CTCSS+DCS checked", ui_col.dim);
++	}
++	sb_init(&b, buf, sizeof buf);
++	sb_str(&b, ss.tx_blocked ? "Done Back=exit TX:LOCK" : "Done Back=exit TX:FREE");
++	gfx_text(&font_5x8, 0, 44, buf, ss.tx_blocked ? ui_col.warn : ui_col.dim);
++}
++#endif
++
+ static void spectrum_draw(void)
+ {
++#if SPEC_RX_SCAN
++	if (ss.result == PROBE_RUN || ss.result == PROBE_DONE) {
++		draw_probe_diag();
++		return;
++	}
++#endif
+ 	gfx_clear(ui_col.bg);
+ 	draw_header();
+ 	draw_info();
+@@ -470,6 +630,7 @@ static void spectrum_draw(void)
+ 
+ static void take(void)
+ {
++	spectrum_screen(true);
+ 	if (!inited) {
+ 		inited = true;
+ 		uint32_t hz = ui_view()->ch.rx_hz != 0 ? ui_view()->ch.rx_hz : 145500000u;
+@@ -515,6 +676,7 @@ static void spectrum_enter(void)
+ static void spectrum_leave(void)
+ {
+ 	release();
++	spectrum_screen(false);
+ }
+ 
+ #if CONFIG_MONITOR_SCAN
+@@ -664,6 +826,23 @@ bool ui_spectrum_key(const input_event_t *ev)
+ 	}
+ 	if (entering)
+ 		return entry_key(ev);
++#if SPEC_RX_SCAN
++	if (ev->action == ACT_DIGIT_7 && ev->gesture == GESTURE_LONG) {
++		if (!hearing && spectrum_probe(true)) {
++			spectrum_get(&ss, lvl, points());
++			if (ss.listen_hz) {
++				pinned = ss.listen_hz;
++				marker = (pinned - start_hz()) / step_hz();
++			}
++			ui_dirty();
++		}
++		return true;
++	}
++	if (ev->action == ACT_BACK && ev->gesture == GESTURE_PRESS && spectrum_probe(false)) {
++		ui_dirty();
++		return true;
++	}
++#endif
+ 	if (ev->action == ACT_ENC_STEP) {
+ 		uint32_t before = start_hz();
+ 		int ticks = ev->value;
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index a84b5b3..a13dbbf 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -242,6 +242,19 @@ criterion, not the secondary noise decision. An exact grid match is still requir
+ After retuning to an eligible run's strongest point, FM opens immediately without another RSSI gate.
+ The normal 25 ms polls, quiet tail, manual Skip, ban and digital handoff remain in force.
+ 
++With an optional 1 kHz logic input, automatic audible FM also checks 50 CTCSS frequencies and 104 DCS
++codes in either polarity. Two half-second edge counts and a phase check confirm a tone; three matching
++23-bit words with at least two sampling phases confirm DCS. The PCM path remains independent. Conflicting
++confirmed results are suppressed. Muting, giving up the receiver, or changing targets ends capture.
++The first logic sample after starting or draining a loss sets the cycle reference; only consecutive ticks
++are timed. A gap or full queue discards the partial window. The scale row reports transitions within the
++last 500 samples, PCM activity (absolute AC at least 16 after warm-up, cleared by 32 quiet samples), and
++a saturating count of logic losses and PCM present-to-missing transitions. Repeated timeouts on a missing
++stream do not count. Each audible capture starts fresh. These measurements do not qualify a tone.
++The board inhibits keying before changing the waveform selector and requires hardware readback on restore.
++If restoration fails, the inhibit survives screen changes and monitor release until a verified restart.
++The input task consumes the Spectrum PTT press before dispatch to the radio; the UI uses it as OK.
++
+ `CONFIG_SPEC_OBSERVE` reads a private decimated copy of the 8 kHz input during audible automatic FM.
+ Two consistent 400 ms tone windows or three repeated 23-bit words with multiple agreeing sampling phases
+ are required. DCS uses 134.4 bit/s, low bit first, positive for one in normal polarity. Equivalent cyclic
+@@ -977,3 +990,17 @@ On the radio (`docs/testing/on-air-coverage.md`, HIL 2026-10-10): zone scan stop
+ watch, the battery saver, the 1750 Hz burst and the roger beep on air; TX inhibit and the TOT warning on the radio's
+ state; VOX only in silence (the `mic_level` hook is unverified); whether PCM beeps play in FM mode is still open
+ (`beep.no_stream` / `beep.blocks` answer that).
++
++### Manual CTCSS/DCS search (experimental)
++
++During automatic FM playback, long 7 suspends waveform observation and holds the receiver without changing the audio gate. The radio task polls every 25 ms. It uses the AT1846S match flags (0x1C) and never trusts the 0x4D readback: the chip can return unrelated values while the written word still reaches the detector.
++
++The board locks transmission before reading the seven full CSS words twice. It clears 0x4A/0x4B/0x4C, clears the TX selection in 0x4E and sets the CTCSS2 detector mode (0x3A[4:0] = 0x0008). CTCSS candidates are written directly to 0x4D with the driver's 0x5B threshold for that candidate. On the MD-UV380 family the search is compiled for both the 5 W and 10 W variants when GPS is off; both use the same AT1846S I2C detector and safety guard. After a 300 ms settle a match (0x1C bit 8) must be seen twice 100 ms apart. Pass 1 tests the 50 standard CTCSS tones. If none matches, the search finds the lower and upper edges of the match window with 0.1 Hz candidate steps inside a 30 Hz margin, takes the center, snaps to the nearest standard CTCSS tone and verifies it.
++
++If CTCSS finds no tone, the search scans the 104 standard DCS codes in normal and inverted polarity (208 candidates). Each candidate writes 0x4A = 13440 (134.4 Hz bit rate), 0x4D = 0, the bit-reversed 23-bit Golay word to 0x4B/0x4C, the polarity and 23-bit mode to 0x4E bits 8:6, and selects the normal or inverted DCS detector (0x3A[4:0] = 0x0002 or 0x0004). After a 350 ms settle the corresponding flag (0x1C bit 7 normal, bit 6 inverted) must be seen twice 100 ms apart. The first confirmed match is reported. No tone is applied or saved.
++
++The board force-writes and reads back every original word before releasing the lock. Unverified restoration inhibits transmission until reset. Back cancels a running search or dismisses a finished one without leaving Spectrum; OK and PTT still capture the frequency; loss of audible FM cancels the search.
++
++The Spectrum error row reports `ERR SAVE`, `ERR PREP`, `ERR WRITE`, `ERR READ`, or `ERR RESTORE`. The first failed transfer or comparison in that operation supplies the hexadecimal address; `LOCK` or `PAGE` is a guard rejection. The fault suffix is `WR` (write failed), `RD` (read failed), or `DF` (readback differs from the expected word). For `DF`, the scale row shows `EXP` and `ACT` in hexadecimal. A failed restore supersedes the original error.
++
++`TX:LOCK` and `TX:FREE` describe the CSS safety interlock after cleanup but before waveform capture resumes, not general permission to transmit or Spectrum PTT handling. A failed snapshot after locking or an unverified restore leaves TX inhibited. The full 0x4E word must match after cancellation and success, even if the write was acknowledged.
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+index 50f34f1..d308d05 100644
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -79,6 +79,15 @@ and the saved scan list are unchanged. Before any signal has stopped the scan, t
+ 
+ ## Spectrum FM listening
+ 
++Press PTT once to copy the playing frequency (or the marker) to the VFO, just like OK.
++Holding that press does not transmit. Release it and press again after the receiver returns.
++On builds with experimental waveform detection, transmission stays disabled if the radio cannot
++verify the receiver configuration. Power cycle the radio before trying again.
++
++During automatic listening, the waveform detector checks standard tones and both DCS polarities
++alongside the audio detector. Equivalent DCS names describe the same signal. A blank reading means
++no confirmed result, not necessarily an uncoded signal. The waveform connection is unverified.
++
+ Spectrum can also catch a weak cyan peak up to 16 dB below SQ if FM noise is low on both the sweep and
+ a settled recheck. Only one such peak is checked per pass. Raising SQ raises that lower limit too. Choose
+ a step and start frequency that put the wanted channel on the grid. Yellow means the reading reached SQ.
+@@ -93,6 +102,12 @@ The optional passive observer shows a steady FM subtone such as `77.0 Hz` or `D0
+ automatic listening. The two names describe the same waveform. A missing label does not rule out a tone.
+ This is analog squelch signaling, not a DMR decoder, and never controls the speaker.
+ 
++While automatic FM is audible, photograph the frequency, tone and scale row together after at least a second.
++In `GPIO:77 PCM:+ ERR:0`, GPIO counts transitions in the last complete half second, not decoded Hz.
++`-` means no samples yet, `.` means collecting, and `L` or `H` means steady low or high.
++PCM shows `-` for missing audio samples, `0` for quiet or warming up, and `+` for activity.
++ERR counts input interruptions in this catch (255 or more displays as 255). The scale returns when listening ends.
++
+ In **Tools > Spectrum**, with **Listen** on, the speaker mutes as soon as the signal drops more than 3 dB
+ below the threshold. The radio stays on the same frequency for 1.5 seconds after the last audible signal.
+ If a reply reaches the threshold, the speaker opens again. Otherwise the sweep resumes. Hold **SK1** to
+@@ -283,3 +298,13 @@ Starting dual watch stops a zone scan. With **Large text** on (Settings > Displa
+ marked with an arrow.
+ 
+ [Design and layouts for every display](../ux/dual-watch.md)
++
++### Manual CTCSS/DCS search
++
++In the experimental build (5 W and 10 W without GPS), hold **7** while Spectrum automatically plays FM. Keep the signal present. The search first scans the 50 standard CTCSS tones (**Scan**, then **Refine low/high** and **Verify**), which takes about 15–25 seconds. If no CTCSS tone is found it scans 104 DCS codes in both polarities (**DCS 12/208 D023N**); a DCS scan can take up to about a minute and a half. The result is **Found 77.0 Hz** (with the measured center), **Found D023N**, or **No sub-audio tone**. The search does not save or apply a tone.
++
++**Back** cancels a running search or closes the result panel without leaving Spectrum. OK and PTT still capture the frequency; release PTT before pressing it again. If the signal disappears, the search stops and restores the settings. If you see **ERR**, note the entire line, leave Spectrum, and power cycle the radio before further use.
++
++**SAVE** means the initial settings could not be saved or checked, **PREP** the detector setup could not be applied or verified, **WRITE** a candidate could not be written, **READ** the detector flags could not be read, and **RESTORE** the original settings could not be restored and verified. **RESTORE** takes priority. The next field is a hexadecimal register address, **LOCK** (bus or state guard), or **PAGE** (wrong register page). **WR** means a write failed, **RD** a read failed, and **DF** the radio returned a different value than expected; for **DF** the scale row shows the expected word (**EXP**) and the actual word (**ACT**).
++
++`TX:LOCK` means a safety lock remained when the search stopped. `TX:FREE` means no such lock remained before normal waveform capture resumed. It does not mean PTT will transmit in Spectrum.
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+index b58d93e..ebc1afd 100644
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -8,6 +8,19 @@
+ #include <stdint.h>
+ #include <stdbool.h>
+ 
++#if UVF_RX_SCAN
++enum { RX_LOCK = 0x100, RX_PAGE };
++enum { RX_WORD_NONE, RX_WORD_WRITE, RX_WORD_READ, RX_WORD_MISMATCH };
++enum { RX_DIAG_PREPARE, RX_DIAG_WRITE, RX_DIAG_FLAGS, RX_DIAG_DCS };
++#define RX_DIAG_DCS_INV	0x8000u	// RX_DIAG_DCS: inverted polarity in the candidate word
++typedef struct {
++	uint16_t detail, expected, actual;
++	uint16_t readback, flags, original;
++	uint16_t setup_3a, setup_5b;
++	uint8_t fault;
++} rx_diag_t;
++#endif
++
+ // RADIO_MODE_P25, RADIO_MODE_NXDN and RADIO_MODE_YSF are a channel's modes only (the radio core runs them with the
+ // board in RADIO_MODE_DMR, its modem chip's digital mode, docs/spec/p25.md 7, docs/spec/nxdn.md 6, docs/spec/ysf.md 8):
+ // set_mode never gets them
+@@ -129,6 +142,17 @@ typedef struct {
+ 	// moves to hz (the filter, the audio path and the rest stay as rx() set them); the core calls rx() again before
+ 	// anything else uses the receiver. False: out of band. NULL: no spectrum on this radio
+ 	bool (*sweep_tune)(uint32_t hz);
++#if CONFIG_SPEC_OBSERVE
++	void (*css_capture)(bool on);
++	int (*css_level)(void); // 0/1, -1 empty, -2 lost samples
++	bool (*css_unsafe)(void);
++#if UVF_RX_SCAN
++	// NULL tone: take; restore overrides all. Detail: failing address or guard code.
++	bool (*rx_probe)(const subtone_t *tone, int *match, bool restore, rx_diag_t *diag);
++	// CTCSS2/DCS detector setup, a direct CTCSS or DCS candidate write, or a 0x1C flags read.
++	bool (*rx_probe_diag)(uint8_t op, uint16_t word, rx_diag_t *diag);
++#endif
++#endif
+ } hal_radio_t;
+ 
+ #endif
+diff --git a/platform/stm32f4/time.c b/platform/stm32f4/time.c
+index c61d9b8..40fbbeb 100644
+--- a/platform/stm32f4/time.c
++++ b/platform/stm32f4/time.c
+@@ -108,10 +108,17 @@ void HAL_Delay(uint32_t Delay)
+ 	hal_delay_ms(Delay);
+ }
+ 
++#if defined(UVF_CSS_PIN) && CONFIG_SPECTRUM && CONFIG_SPEC_OBSERVE
++void uvf_css_tick(void);
++#endif
++
+ void vApplicationTickHook(void)
+ {
+ 	fold();
+ 	stm32_irq_stack_check();
++#if defined(UVF_CSS_PIN) && CONFIG_SPECTRUM && CONFIG_SPEC_OBSERVE
++	uvf_css_tick();
++#endif
+ }
+ 
+ // The tick interrupt: the hang check first (crash-log.md 1.1), here rather than in the tick hook, which xTaskResumeAll
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index c7cf82f..4f923e3 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -1352,6 +1352,14 @@ run-watchdog: watchdogTest
+ # stand-in FreeRTOS headers
+ SPECT   := spectrumTest.c $(CORE)/radio/spectrum.c
+ 
++.PHONY: probe-test
++probe-test:
++	$(CC) $(CFLAGS) -Istubs/spectrum -I$(ROOT)/hal -I$(CORE)/ui -DCONFIG_MONITOR_SCAN=1 \
++		-DUVF_RX_SCAN=1 -DCONFIG_GPS=0 -DCONFIG_APRS_RX=1 -DCONFIG_SUBTONE=1 -DCONFIG_SPECTRUM=1 -DCONFIG_SPEC_CONFIRM=1 -DCONFIG_SPEC_OBSERVE=1 \
++		-o probeTest probeTest.c $(CORE)/radio/spectrum.c $(CORE)/ui/fmt.c $(CORE)/ui/i18n.c \
++		$(CORE)/radio/tones.c $(CORE)/usbaudio/audio_mux.c $(CORE)/usbaudio/pcm_slip.c $(ROOT)/drivers/rf/subaudio/subaudio.c $(ROOT)/drivers/rf/at1846s/at1846s.c -lm
++	./probeTest
++
+ .PHONY: observe-test
+ observe-test:
+ 	$(CC) $(CFLAGS) -Istubs/spectrum -I$(ROOT)/hal -I$(CORE)/ui -DCONFIG_MONITOR_SCAN=1 \
+diff --git a/tests/host/confirmTest.c b/tests/host/confirmTest.c
+index 24406f9..7f8dcec 100644
+--- a/tests/host/confirmTest.c
++++ b/tests/host/confirmTest.c
+@@ -24,7 +24,15 @@ void radio_req_vfo(bool on) { assert(on); }
+ void radio_req_vfo_set(uint32_t hz) { captured = hz; }
+ bool radio_req_spectrum(bool on, uint32_t hz) { if (hz) identified = hz; return true; }
+ const radio_view_t *ui_view(void) { static radio_view_t v; return &v; }
+-void gfx_clear(color_t c) {}
++#if CONFIG_SPEC_OBSERVE
++static char scale_row[40];
++#endif
++void gfx_clear(color_t c)
++{
++#if CONFIG_SPEC_OBSERVE
++	scale_row[0] = 0;
++#endif
++}
+ void gfx_pixel(int x, int y, color_t c) {}
+ void gfx_hline(int x, int y, int w, color_t c) { if (y >= Y_WF) paints++; }
+ void gfx_vline(int x, int y, int h, color_t c) { if (c == C_WHITE) line_height = h; }
+@@ -32,7 +40,16 @@ void gfx_fill(int x, int y, int w, int h, color_t c) { if (w == 1) bar[x] = c; }
+ int gfx_text_width(const font_t *f, const char *s) { return (int)strlen(s) * 6; }
+ #if CONFIG_SPEC_OBSERVE
+ static char info[40];
+-int gfx_text(const font_t *f, int x, int y, const char *s, color_t c) { if (y == Y_INFO) snprintf(info, sizeof info, "%s", s); return 0; }
++int gfx_text(const font_t *f, int x, int y, const char *s, color_t c) {
++	if (y == Y_INFO)
++		snprintf(info, sizeof info, "%s", s);
++	if (y == Y_SCALE) {
++		assert(x >= 0 && x + gfx_text_width(f, s) <= W && y + 8 <= Y_WF);
++		if (!x)
++			snprintf(scale_row, sizeof scale_row, "%s", s);
++	}
++	return 0;
++}
+ #else
+ int gfx_text(const font_t *f, int x, int y, const char *s, color_t c) { return 0; }
+ #endif
+@@ -53,7 +70,7 @@ static void sample(radio_status_t *s)
+ 			.noise = noise[(current - start_hz()) / step_hz()] };
+ }
+ static void audio(bool on) { audible = on; opens += on; }
+-static const hal_radio_t mock = { .rx = rx, .sweep_tune = retune, .status = sample, .audio = audio };
++static hal_radio_t mock = { .rx = rx, .sweep_tune = retune, .status = sample, .audio = audio };
+ static const band_t bands[] = {{ .lo_hz = 136000000, .hi_hz = 174000000 },
+ 	{ .lo_hz = 400000000, .hi_hz = 480000000 }};
+ const board_t board = { .radio = &mock, .bands = bands, .band_count = 2 };
+diff --git a/tests/host/observeTest.c b/tests/host/observeTest.c
+index ea69366..52fa9bb 100644
+--- a/tests/host/observeTest.c
++++ b/tests/host/observeTest.c
+@@ -12,6 +12,191 @@ static void end(void) { callback = NULL; }
+ static const hal_audio_t hw = { .start = begin, .stop = end };
+ uint32_t hal_millis(void) { return clock_us / 1000; }
+ static unsigned seed = 123;
++static uint16_t chip;
++static int op, fault, corrupt;
++static bool css_read(uint16_t *v)
++{
++	*v = chip;
++	if (++op == corrupt)
++		*v ^= 32;
++	return op != fault;
++}
++static bool css_write(uint16_t v)
++{
++	assert(!((v ^ chip) & ~32u));
++	chip = v; // A lost acknowledgment may follow a successful transfer.
++	return ++op != fault;
++}
++#include "../../boards/uv380_family/css_guard.h"
++
++#include "FreeRTOS.h"
++static struct { uint32_t CYCCNT, IDR; } regs;
++#define DWT (&regs)
++#define GPIOB (&regs)
++#define SystemCoreClock 168000000u
++#include "../../boards/uv380_family/css_tick.h"
++
++static void tick(unsigned level, unsigned us)
++{
++	regs.IDR = level << 1;
++	regs.CYCCNT += us * 168u;
++	uvf_css_tick();
++	clock_us += us;
++}
++
++static void redraw(const char *expected)
++{
++	ui_spectrum_tick();
++	spectrum_draw();
++	assert(!strcmp(scale_row, expected));
++}
++
++static void recovery(void)
++{
++	mock.css_level = css_level;
++	prepare_peak(false);
++	redraw("GPIO:- PCM:- ERR:0");
++	regs.CYCCNT = UINT32_MAX - 100000;
++	css_start();
++	tick(1, 1);
++	tick(0, 1000);
++	assert(css_level() == 1 && css_level() == 0 && css_level() == -1);
++	for (int i = 0; i < 64; i++)
++		tick(0, 1000);
++	tick(0, 30000);
++	assert(css_level() == -2 && css_level() == -1);
++	tick(1, 1000);
++	assert(css_level() == 1);
++	tick(0, 200);
++	assert(css_level() == -2);
++	for (int k = 0; k < 1000; k++) {
++		tick(k >= 500, 1000);
++		if (k % 25 == 24)
++			spectrum_run(hal_millis());
++		if (k == 24) redraw("GPIO:. PCM:- ERR:0");
++		if (k == 499) redraw("GPIO:L PCM:- ERR:0");
++	}
++	redraw("GPIO:H PCM:- ERR:0");
++	for (int pass = 0; pass < 2; pass++) {
++		tick(0, 4000);
++		for (int i = 0; i < 20; i++) tick(0, 1000);
++		spectrum_run(hal_millis());
++		ui_spectrum_tick();
++		assert(ss.losses == pass + 1 && !ss.sub_id && ss.gpio_edges == SPEC_GPIO_NONE);
++		uint32_t word = subaudio_dcs_word(023);
++		for (unsigned k = 0; k < 1100; k++) {
++			tick(pass ? (word >> (k * 84 / 625 % 23)) & 1 : (k * 770 / 5000) & 1, 1000);
++			if (k % 25 == 24) spectrum_run(hal_millis());
++		}
++		ui_spectrum_tick();
++		spectrum_draw();
++		assert(strstr(info, pass ? "D023N/D047I" : "77.0 Hz"));
++		assert(ss.losses == pass + 1 && ss.gpio_edges > 0);
++		printf("%s | %s\n", info, scale_row);
++	}
++	for (int i = 0; i < 260; i++) {
++		tick(1, 1000);
++		tick(1, 3000);
++		spectrum_run(hal_millis());
++	}
++	for (int i = 0; i < 500; i++) {
++		tick(i & 1, 1000);
++		if (i % 25 == 24) spectrum_run(hal_millis());
++	}
++	redraw("GPIO:499 PCM:- ERR:255");
++	window.start = limits().lo;
++	spectrum_draw();
++	assert(strstr(scale_row, "GPIO:499"));
++	window.start = limits().hi - step_hz() * (points() - 1u);
++	spectrum_draw();
++	assert(strstr(scale_row, "GPIO:499"));
++	spectrum_leave();
++	spectrum_draw();
++	assert(!strstr(scale_row, "GPIO"));
++	spectrum_end();
++	css.active = false;
++	prepare_peak(false);
++	redraw("GPIO:- PCM:- ERR:0");
++	puts("PASS tick recovery, wrap, overflow, UI limits and release");
++}
++
++static int pending_level = -1;
++static int level_read(void)
++{
++	int v = pending_level;
++	pending_level = -1;
++	return v;
++}
++static uint32_t waveform(unsigned tone, uint32_t word, unsigned phase)
++{
++	prepare_peak(false);
++	for (unsigned k = 0; k < 1100; k++) {
++		pending_level = tone ? ((k * tone + phase) / 5000) & 1u :
++			(word >> (((k * 84 + phase) / 625) % 23)) & 1u;
++		clock_us += 1000;
++		spectrum_run(hal_millis());
++	}
++	ui_spectrum_tick();
++	uint32_t got = ss.sub_id;
++	pending_level = -2;
++	spectrum_run(hal_millis());
++	ui_spectrum_tick();
++	assert(!ss.sub_id);
++	return got;
++}
++static void waveform_test(void)
++{
++	assert(css_unsafe());
++	chip = 0xc3;
++	assert(css_restore());
++	for (int i = 1; i <= 6; i++) {
++		op = 0;
++		fault = i;
++		if (i <= 3) {
++			assert(!css_enable() && !css_unsafe() && chip == 0xc3);
++		} else {
++			assert(css_enable() && css_unsafe());
++			assert(!css_restore() && css_unsafe());
++			assert(css_restore() && !css_unsafe() && chip == 0xc3);
++		}
++	}
++	fault = op = 0;
++	corrupt = 3;
++	assert(!css_enable() && chip == 0xc3 && !css_unsafe());
++	assert(css_enable());
++	chip |= 0x100;
++	corrupt = op + 3;
++	assert(!css_restore() && css_unsafe() && chip == 0x1c3);
++	mock.css_unsafe = css_unsafe;
++	mock.css_level = level_read;
++	assert(spectrum_consume_ptt(true));
++	assert(css_restore());
++	assert(spectrum_consume_ptt(true));
++	assert(!spectrum_consume_ptt(false));
++	uint32_t hz = prepare_peak(true);
++	assert(spectrum_consume_ptt(true));
++	key(ACT_PTT, GESTURE_DOWN);
++	assert(captured == hz);
++	spectrum_leave();
++	assert(spectrum_consume_ptt(true));
++	spectrum_end();
++	assert(spectrum_consume_ptt(true));
++	assert(!spectrum_consume_ptt(false) && !spectrum_consume_ptt(true));
++	for (unsigned i = 0; i < TONES_CTCSS_COUNT; i++) {
++		unsigned tone = tones_ctcss[i];
++		assert(waveform(tone, 0, i * 139) == tone);
++	}
++	for (unsigned i = 0; i < TONES_DCS_COUNT; i++) {
++		for (int inv = 0; inv < 2; inv++) {
++			uint32_t word = subaudio_dcs_word(tones_dcs[i]) ^ (inv ? 0x7fffff : 0);
++			uint32_t got = waveform(0, word, i * 117);
++			assert(((got >> (16 + inv * 8)) & 255) == i + 1);
++		}
++	}
++	assert(!waveform(0, 0, 0) && !waveform(0, 0x7fffff, 0) && !waveform(1344, 0, 0));
++	puts("PASS CSS waveform, sample gaps, PTT capture and hold, I2C faults");
++}
++
+ static uint32_t run(int tone, uint32_t word, int noise, bool narrow)
+ {
+ 	prepare_peak(narrow);
+@@ -64,16 +249,25 @@ int main(void)
+ 		}
+ 	}
+ 	assert(!run(0,0,0,false));
++	redraw("GPIO:- PCM:0 ERR:0");
+ 	assert(!run(0,0,1000,true));
+ 	assert(!run(1344,0,0,true));
+ 	assert(run(770,0,0,false)==770);
++	redraw("GPIO:- PCM:+ ERR:0");
+ 	clock_us += 70000;
+ 	spectrum_run(hal_millis()); ui_spectrum_tick(); assert(!ss.sub_id);
++	redraw("GPIO:- PCM:- ERR:1");
++	spectrum_run(hal_millis());
++	redraw("GPIO:- PCM:- ERR:1");
+ 	quiet(); spectrum_run(hal_millis()); audio_mux_service(hal_millis()); assert(!callback && !audible);
++	ui_spectrum_tick(); spectrum_draw(); assert(!strstr(scale_row, "GPIO"));
+ 	assert(run(770,0,0,true)==770);
+ 	key(ACT_MONITOR,GESTURE_DOWN); spectrum_run(hal_millis()); audio_mux_service(hal_millis());
+ 	assert(!callback && audible);
++	ui_spectrum_tick(); spectrum_draw(); assert(!strstr(scale_row, "GPIO"));
+ 	spectrum_end();
++	recovery();
++	waveform_test();
+ 	printf("50 CTCSS and 208 DCS inputs: %u misses\n",misses);
+ 	return misses != 0;
+ }
+diff --git a/tests/host/probeTest.c b/tests/host/probeTest.c
+new file mode 100644
+index 0000000..5225bf3
+--- /dev/null
++++ b/tests/host/probeTest.c
+@@ -0,0 +1,403 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++#define main confirm_regression
++#include "confirmTest.c"
++#undef main
++#include "rf/at1846s/at1846s.h"
++#include "usbaudio/audio_mux.h"
++uint32_t hal_millis(void) { return clock_us / 1000; }
++static uint16_t words[128];
++static bool css_read(uint16_t *v) { *v = words[0x3A]; return true; }
++static bool css_write(uint16_t v) { words[0x3A] = v; return true; }
++#include "../../boards/uv380_family/css_guard.h"
++#include "../../boards/uv380_family/rx_probe.h"
++
++static at1846s_t dev;
++static unsigned phase, calls[5], restoring_reads, save_reads, bad;
++static unsigned prep_writes, ctc_writes, dcs_writes, write_half, dcs_half, write_kind;
++static uint16_t candidate_word, dcs_candidate;
++static uint16_t rx_word, tol_word, rx_dcs_code;
++static bool rx_dcs_inv, current_is_dcs;
++static uint8_t expect_type;
++static uint16_t expect_value;
++static bool wave_on;
++enum { OK = 0, SNAPSHOT_READ, SNAPSHOT_DIFF, LOCKED, PAGE, PREP_WRITE_4E, PREP_DIFF_4E,
++	WRITE_4D, WRITE_5B, READ_FLAGS, DCS_WRITE_4B, LOST_4E, CORRUPT_4E, READ_3A };
++static bool restore_error(unsigned f) { return f == LOST_4E || f == CORRUPT_4E || f == READ_3A; }
++static bool snapshot_error(unsigned f) { return f == SNAPSHOT_READ || f == SNAPSHOT_DIFF; }
++static const uint16_t baseline[] = { 0x0678, 0x0056, 0xBEAD, 0x2345, 0x1010, 0xB639, 0x00C3 };
++static const uint8_t prep_regs[] = { 0x4A, 0x4B, 0x4C, 0x4E, 0x3A };
++static void dump(const char *label)
++{
++	printf("%-7s", label);
++	for (unsigned i = 0; i < PROBE_N; i++)
++		printf(" %02X=%04X", probe_regs[i], words[probe_regs[i]]);
++	printf(" lock=%d\n", css_unsafe());
++}
++static void edge(void)
++{
++	assert(css_unsafe() && !wave_on);
++	assert(!spectrum_consume_ptt(false));
++	assert(spectrum_consume_ptt(true));
++	calls[phase]++;
++}
++static bool put(void *ctx, uint8_t reg, uint16_t v)
++{
++	edge();
++	if (phase == 1) {
++		assert(prep_writes < sizeof prep_regs / sizeof *prep_regs);
++		assert(reg == prep_regs[prep_writes]);
++		if (reg == 0x4E) assert(v == 0xB039);
++		if (reg == 0x3A) assert(v == 0x00C8);
++		if (reg == 0x4A || reg == 0x4B || reg == 0x4C) assert(v == 0);
++		prep_writes++;
++		if (bad == PREP_WRITE_4E && reg == 0x4E)
++			return probe_write_result(reg, v, false);
++	} else if (phase == 2 && write_kind == 1) {
++		if (!write_half) {
++			assert(reg == 0x4D);
++			if (ctc_writes < TONES_CTCSS_COUNT)
++				assert(v == tones_ctcss[ctc_writes] * 10u);
++			candidate_word = v;
++			ctc_writes++;
++			write_half = 1;
++			if (bad == WRITE_4D && ctc_writes == 1)
++				return probe_write_result(reg, v, false);
++		} else {
++			assert(reg == 0x5B);
++			uint8_t th = at1846s_ctcss_threshold(candidate_word);
++			assert(v == (uint16_t)((th << 8) | th));
++			write_half = 0;
++			if (bad == WRITE_5B && ctc_writes == 1)
++				return probe_write_result(reg, v, false);
++		}
++	} else if (phase == 2 && write_kind == 2) {
++		uint16_t code = dcs_candidate & 0x07FFu;
++		bool inv = (dcs_candidate & RX_DIAG_DCS_INV) != 0;
++		uint32_t golay = subaudio_dcs_word(code), dcs = 0;
++		for (uint8_t i = 0; i < 23u; i++)
++			dcs |= ((golay >> i) & 1u) << (22u - i);
++		bool fail = bad == DCS_WRITE_4B && dcs_writes == 1 && reg == 0x4B;
++		switch (dcs_half) {
++		case 0: assert(reg == 0x4A && v == AT1846S_DCS_TONE_REG); dcs_writes++; break;
++		case 1: assert(reg == 0x4D && v == 0); break;
++		case 2: assert(reg == 0x4B && v == (uint16_t)(dcs >> 16)); break;
++		case 3: assert(reg == 0x4C && v == (uint16_t)(dcs & 0xFFFFu)); break;
++		case 4: assert(reg == 0x4E && v == (inv ? 0x35B9 : 0x34B9)); break;
++		case 5: assert(reg == 0x3A && v == (inv ? 0x00C4 : 0x00C2)); break;
++		default: assert(0);
++		}
++		dcs_half++;
++		if (fail)
++			return probe_write_result(reg, v, false);
++	} else if (phase == 4) {
++		if (bad == LOST_4E && reg == 0x4E)
++			return true;
++	} else {
++		assert(0);
++	}
++	words[reg] = v;
++	return true;
++}
++static bool get(void *ctx, uint8_t reg, uint16_t *v)
++{
++	edge();
++	if (phase == 0) {
++		unsigned idx = save_reads++;
++		*v = words[reg];
++		if (bad == SNAPSHOT_READ && reg == 0x4B && idx < PROBE_N)
++			return probe_transfer(reg, false);
++		if (bad == SNAPSHOT_DIFF && reg == 0x4B && idx >= PROBE_N)
++			*v ^= 1;
++		return true;
++	}
++	if (phase == 1) {
++		*v = words[reg];
++		if (bad == PREP_DIFF_4E && reg == 0x4E)
++			*v ^= 1;
++		return true;
++	}
++	if (phase == 3) {
++		assert(reg == 0x1C);
++		if (bad == READ_FLAGS)
++			return probe_transfer(reg, false);
++		uint16_t flag = 0;
++		if (current_is_dcs) {
++			uint16_t code = dcs_candidate & 0x07FFu;
++			bool inv = (dcs_candidate & RX_DIAG_DCS_INV) != 0;
++			if (rx_dcs_code && code == rx_dcs_code && inv == rx_dcs_inv)
++				flag = inv ? AT1846S_FLAG_DCS_INV : AT1846S_FLAG_DCS;
++		} else {
++			int d = (int)words[0x4D] - (int)rx_word;
++			if (d < 0)
++				d = -d;
++			if (rx_word && (unsigned)d <= tol_word)
++				flag = AT1846S_FLAG_CTCSS2;
++		}
++		*v = AT1846S_FLAG_SQ | 0x3C00u | flag;
++		return true;
++	}
++	assert(phase == 4);
++	assert(reg == probe_regs[restoring_reads++]);
++	*v = words[reg];
++	if (bad == CORRUPT_4E && reg == 0x4E)
++		*v ^= 0x200;
++	if (bad == READ_3A && reg == 0x3A)
++		return probe_transfer(reg, false);
++	return true;
++}
++static const at1846s_bus_t bus = { .read = get, .write = put };
++static void waveform(bool on)
++{
++	if (on) {
++		if (!css_unsafe()) {
++			assert(css_enable());
++			wave_on = true;
++		}
++	} else if (wave_on) {
++		assert(css_restore());
++		wave_on = false;
++	}
++}
++static bool probe_adapter(const subtone_t *tone, int *match, bool restore, rx_diag_t *diag)
++{
++	assert(tone == NULL && match == NULL);
++	phase = restore ? 4 : 0;
++	if (phase == 0) {
++		dump("before");
++		save_reads = 0;
++		restoring_reads = 0;
++	}
++	if (phase == 4)
++		dump("during");
++	if (!phase && (bad == LOCKED || bad == PAGE)) {
++		*diag = (rx_diag_t){ .detail = bad == LOCKED ? RX_LOCK : RX_PAGE };
++		return false;
++	}
++	bool ok = probe_io(&dev, NULL, NULL, restore);
++	*diag = probe_fault;
++	if (restore) {
++		dump("after");
++		assert(restoring_reads == PROBE_N && ok == !restore_error(bad) &&
++		       css_unsafe() == restore_error(bad));
++		for (unsigned i = 0; i < PROBE_N; i++) {
++			uint8_t reg = probe_regs[i];
++			bool valid = dev.valid[0][reg >> 5] & (1u << (reg & 31));
++			if (restore_error(bad) && reg == (bad == READ_3A ? 0x3A : 0x4E))
++				assert(!valid);
++			else
++				assert(valid && dev.cache[0][reg] == baseline[i] && words[reg] == baseline[i]);
++		}
++	}
++	return ok;
++}
++static bool diag_adapter(uint8_t op, uint16_t word, rx_diag_t *diag)
++{
++	phase = op == RX_DIAG_PREPARE ? 1 : (op == RX_DIAG_WRITE || op == RX_DIAG_DCS) ? 2 : 3;
++	if (op == RX_DIAG_WRITE) {
++		write_kind = 1;
++		write_half = 0;
++		current_is_dcs = false;
++	} else if (op == RX_DIAG_DCS) {
++		write_kind = 2;
++		dcs_half = 0;
++		dcs_candidate = word;
++		current_is_dcs = true;
++	}
++	bool ok = probe_diag_op(&dev, op, word, diag);
++	if (ok && op == RX_DIAG_PREPARE) {
++		assert(words[0x4A] == 0 && words[0x4B] == 0 && words[0x4C] == 0 &&
++		       words[0x4E] == 0xB039 && words[0x3A] == 0x00C8 && words[0x5B] == baseline[4]);
++		assert(words[0x4D] == baseline[3]);
++	}
++	return ok;
++}
++enum { DONE, BACK, PTT, OK_KEY, DROP, BACK_DCS };
++static void tick(void)
++{
++	clock_us += 25000;
++	spectrum_run(clock_us / 1000);
++	ui_spectrum_tick();
++	spectrum_draw();
++}
++static void scenario(const char *name, int path, unsigned fault)
++{
++	puts(name);
++	css_locked = probe_locked = false;
++	memset(calls, 0, sizeof calls);
++	bad = fault;
++	prep_writes = ctc_writes = dcs_writes = write_half = dcs_half = write_kind = 0;
++	save_reads = restoring_reads = 0;
++	at1846s_attach(&dev, &bus);
++	dev.page = 0;
++	for (unsigned i = 0; i < PROBE_N; i++)
++		words[probe_regs[i]] = baseline[i];
++	assert(!spectrum_consume_ptt(false));
++	uint32_t hz = prepare_peak(false);
++	assert(wave_on);
++	key(ACT_DIGIT_7, GESTURE_LONG);
++	unsigned seen = 0;
++	for (unsigned i = 0; i < 8000 && ss.result != PROBE_DONE && ss.result != PROBE_ERROR; i++) {
++		tick();
++		bool act = path == BACK_DCS ? (ss.result == PROBE_RUN && ss.phase == 5 && ss.index >= 2) :
++			(ss.result == PROBE_RUN && ss.index >= 3);
++		if (act && !seen++) {
++			if (path == BACK || path == BACK_DCS)
++				key(ACT_BACK, GESTURE_PRESS);
++			else if (path == PTT || path == OK_KEY) {
++				key(path == PTT ? ACT_PTT : ACT_SELECT, path == PTT ? GESTURE_DOWN : GESTURE_PRESS);
++				assert(captured == hz && !held);
++				spectrum_leave();
++				spectrum_end();
++				assert(restoring_reads == PROBE_N && words[0x4D] == baseline[3]);
++				assert(!spectrum_consume_ptt(false));
++				assert(!spectrum_consume_ptt(true));
++				return;
++			} else if (path == DROP) {
++				quiet();
++				tick();
++				assert(ss.result == PROBE_IDLE && restoring_reads == PROBE_N);
++				assert(words[0x4D] == baseline[3] && held);
++				spectrum_leave();
++				spectrum_end();
++				return;
++			}
++		}
++		if ((path == BACK || path == BACK_DCS) && seen && ss.result == PROBE_IDLE)
++			break;
++	}
++	if (path == BACK || path == BACK_DCS) {
++		tick();
++		assert(ss.result == PROBE_IDLE && restoring_reads == PROBE_N && held);
++		assert(words[0x4D] == baseline[3] && !probe_locked);
++		spectrum_leave();
++		spectrum_end();
++		return;
++	}
++	if (fault == OK) {
++		assert(ss.result == PROBE_DONE && !ss.tx_blocked && wave_on && restoring_reads == PROBE_N);
++		if (expect_type) {
++			assert(ss.has_tone && ss.found_type == expect_type && ss.found == expect_value);
++			if (expect_type == TONE_CTCSS) {
++				assert(ss.matches > 0 && ss.center == expect_value);
++				assert(dcs_writes == 0);
++			} else {
++				assert(ctc_writes == TONES_CTCSS_COUNT && ss.center == 0);
++			}
++		} else {
++			assert(!ss.has_tone && ss.found_type == TONE_NONE && ss.found == 0);
++			assert(ctc_writes == TONES_CTCSS_COUNT && dcs_writes == 2u * TONES_DCS_COUNT);
++		}
++		assert(words[0x4D] == baseline[3]);
++		for (unsigned i = 0; i < PROBE_N; i++)
++			assert(dev.cache[0][probe_regs[i]] == baseline[i]);
++		key(ACT_BACK, GESTURE_PRESS);
++		ui_spectrum_tick();
++		assert(ss.result == PROBE_IDLE && held && wave_on);
++		spectrum_leave();
++		spectrum_end();
++		assert(!spectrum_consume_ptt(false));
++		assert(!spectrum_consume_ptt(true));
++		return;
++	}
++	bool blocked = restore_error(fault) || snapshot_error(fault);
++	assert(ss.result == PROBE_ERROR);
++	static const struct {
++		unsigned fault, stage, detail, err;
++		uint16_t expected, actual;
++		const char *info, *scale;
++	} table[] = {
++		{ SNAPSHOT_READ, RX_SAVE, 0x4B, RX_WORD_READ, 0, 0, "ERR SAVE 4B RD TX:LOCK", NULL },
++		{ SNAPSHOT_DIFF, RX_SAVE, 0x4B, RX_WORD_MISMATCH, 0x0056, 0x0057, "ERR SAVE 4B DF TX:LOCK", "EXP:0056 ACT:0057" },
++		{ LOCKED, RX_SAVE, RX_LOCK, RX_WORD_NONE, 0, 0, "ERR SAVE LOCK TX:FREE", NULL },
++		{ PAGE, RX_SAVE, RX_PAGE, RX_WORD_NONE, 0, 0, "ERR SAVE PAGE TX:FREE", NULL },
++		{ PREP_WRITE_4E, RX_PREP, 0x4E, RX_WORD_WRITE, 0xB039, 0, "ERR PREP 4E WR TX:FREE", NULL },
++		{ PREP_DIFF_4E, RX_PREP, 0x4E, RX_WORD_MISMATCH, 0xB039, 0xB038, "ERR PREP 4E DF TX:FREE", "EXP:B039 ACT:B038" },
++		{ WRITE_4D, RX_WRITE, 0x4D, RX_WORD_WRITE, 0x1A2C, 0, "ERR WRITE 4D WR TX:FREE", NULL },
++		{ WRITE_5B, RX_WRITE, 0x5B, RX_WORD_WRITE, 0x1212, 0, "ERR WRITE 5B WR TX:FREE", NULL },
++		{ READ_FLAGS, RX_READ, 0x1C, RX_WORD_READ, 0, 0, "ERR READ 1C RD TX:FREE", NULL },
++		{ DCS_WRITE_4B, RX_WRITE, 0x4B, RX_WORD_WRITE, 0x0064, 0, "ERR WRITE 4B WR TX:FREE", NULL },
++		{ LOST_4E, RX_RESTORE, 0x4E, RX_WORD_MISMATCH, 0xB639, 0xB039, "ERR RESTORE 4E DF TX:LOCK", "EXP:B639 ACT:B039" },
++		{ CORRUPT_4E, RX_RESTORE, 0x4E, RX_WORD_MISMATCH, 0xB639, 0xB439, "ERR RESTORE 4E DF TX:LOCK", "EXP:B639 ACT:B439" },
++		{ READ_3A, RX_RESTORE, 0x3A, RX_WORD_READ, 0x00C3, 0, "ERR RESTORE 3A RD TX:LOCK", NULL },
++	};
++	const void *found = NULL;
++	for (unsigned i = 0; i < sizeof table / sizeof *table; i++)
++		if (table[i].fault == fault)
++			found = &table[i];
++	assert(found);
++	const typeof(table[0]) *e = found;
++	assert(ss.stage == e->stage && ss.detail == e->detail && ss.fault == e->err);
++	assert(ss.expected == e->expected && (e->err == RX_WORD_MISMATCH ? ss.actual == e->actual : true));
++	assert(ss.tx_blocked == blocked && wave_on == !blocked);
++	printf("UI %s\n", info);
++	assert(!strcmp(info, e->info));
++	if (e->scale) {
++		assert(!strcmp(scale_row, e->scale));
++	} else {
++		assert(strncmp(scale_row, "EXP:", 4));
++	}
++	assert(spectrum_consume_ptt(true));
++	spectrum_leave();
++	spectrum_end();
++	assert(spectrum_consume_ptt(true));
++	assert(!spectrum_consume_ptt(false));
++	assert(spectrum_consume_ptt(true) == blocked);
++	printf("PTT blocked save=%u prep=%u write=%u read=%u restore=%u; last read included; held=blocked fresh=%s\n",
++	       calls[0], calls[1], calls[2], calls[3], calls[4], blocked ? "blocked" : "allowed");
++}
++int main(void)
++{
++	mock.css_unsafe = css_unsafe;
++	mock.css_capture = waveform;
++	mock.rx_probe = probe_adapter;
++	mock.rx_probe_diag = diag_adapter;
++	rx_dcs_code = 0;
++	rx_dcs_inv = false;
++	// CTCSS cases
++	rx_word = 7700; tol_word = 450; rx_dcs_code = 0; expect_type = TONE_CTCSS; expect_value = 770;
++	scenario("CTCSS 77.0", DONE, OK);
++	rx_word = 7440; expect_type = TONE_CTCSS; expect_value = 744;
++	scenario("CTCSS 74.4 with neighbor", DONE, OK);
++	rx_word = 12300; expect_type = TONE_CTCSS; expect_value = 1230;
++	scenario("CTCSS 123.0 with neighbors", DONE, OK);
++	rx_word = 6700; expect_type = TONE_CTCSS; expect_value = 670;
++	scenario("CTCSS 67.0", DONE, OK);
++	rx_word = 7700; expect_type = TONE_CTCSS; expect_value = 770;
++	scenario("Back cancels", BACK, OK);
++	scenario("PTT exit", PTT, OK);
++	scenario("OK exit", OK_KEY, OK);
++	scenario("Signal drop", DROP, OK);
++	// DCS cases (no CTCSS)
++	rx_word = 0; tol_word = 450; rx_dcs_code = 0023; rx_dcs_inv = false;
++	expect_type = TONE_DCS; expect_value = 0023;
++	scenario("DCS D023N", DONE, OK);
++	rx_dcs_code = 0023; rx_dcs_inv = true;
++	expect_type = TONE_DCS_INV; expect_value = 0023;
++	scenario("DCS D023I", DONE, OK);
++	rx_dcs_code = 0; rx_dcs_inv = false;
++	expect_type = TONE_NONE; expect_value = 0;
++	scenario("DCS Back cancels", BACK_DCS, OK);
++	// no tone
++	rx_dcs_code = 0; rx_dcs_inv = false; expect_type = TONE_NONE; expect_value = 0;
++	scenario("No sub-audio tone", DONE, OK);
++	// faults (CTCSS path unless noted)
++	rx_word = 7700; rx_dcs_code = 0; expect_type = TONE_CTCSS; expect_value = 770;
++	scenario("Snapshot read failure", DONE, SNAPSHOT_READ);
++	scenario("Snapshot mismatch", DONE, SNAPSHOT_DIFF);
++	scenario("Guard lock", DONE, LOCKED);
++	scenario("Guard page", DONE, PAGE);
++	scenario("Prepare write failure", DONE, PREP_WRITE_4E);
++	scenario("Prepare verify mismatch", DONE, PREP_DIFF_4E);
++	scenario("Candidate write failure", DONE, WRITE_4D);
++	scenario("Threshold write failure", DONE, WRITE_5B);
++	scenario("Flags read failure", DONE, READ_FLAGS);
++	rx_word = 0; rx_dcs_code = 0023; rx_dcs_inv = false; expect_type = TONE_DCS; expect_value = 0023;
++	scenario("DCS candidate write failure", DONE, DCS_WRITE_4B);
++	rx_word = 7700; rx_dcs_code = 0; expect_type = TONE_CTCSS; expect_value = 770;
++	scenario("Restore lost 4E write", DONE, LOST_4E);
++	scenario("Restore corrupt 4E readback", DONE, CORRUPT_4E);
++	scenario("Restore read 3A failure", DONE, READ_3A);
++	puts("PASS RX probe CTCSS/DCS search, center refinement, restore and PTT");
++	return 0;
++}
