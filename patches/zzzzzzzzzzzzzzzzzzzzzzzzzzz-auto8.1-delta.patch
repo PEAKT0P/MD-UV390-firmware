@@ -1,0 +1,1976 @@
+diff --git a/core/radio/spec_probe.h b/core/radio/spec_probe.h
+index 596effe..5456fde 100644
+--- a/core/radio/spec_probe.h
++++ b/core/radio/spec_probe.h
+@@ -11,41 +11,81 @@
+ #define PROBE_FLAG_CTCSS2	0x0100u	// 0x1C bit 8: rx CTCSS2 match
+ #define PROBE_FLAG_DCS		0x0080u	// 0x1C bit 7: rx DCS positive match
+ #define PROBE_FLAG_DCS_INV	0x0040u	// 0x1C bit 6: rx DCS negative match
+-enum { M_SCAN, M_REF_LOW, M_REF_HIGH, M_VERIFY, M_DCS };
++enum { M_SCAN, M_GROUP, M_REF_LOW, M_REF_HIGH, M_VERIFY, M_DCS, M_DCS_VERIFY, M_HINT };
+ static struct {
+-	uint32_t since;
+-	volatile bool requested, active;
++	uint32_t since, audible_since;
++	volatile bool requested;
++	bool active, retry, restart, attempted, paused;
+ 	uint8_t mode, step, stage;
+ 	rx_diag_t diag;
+-	uint8_t index, matches;
+-	uint64_t mask;
++	uint8_t index, matches, first, last;
++	uint8_t hint_type;
++	uint16_t hint_value;
+ 	uint16_t candidate, lo, hi, mid, lower_edge, upper_edge, verify_word, found, center;
+ 	uint8_t found_type;
+ } probe;
+ 
++static struct {
++	uint32_t hz;
++	uint16_t value;
++	uint8_t type;
++} hints[16];
++
++static bool probe_available(void)
++{
++	return board.radio->rx_probe && board.radio->rx_probe_diag && board.radio->css_unsafe;
++}
++
+ bool spectrum_probe(bool start)
+ {
+ 	taskENTER_CRITICAL();
+ 	bool ok;
+ 	if (start) {
+-		ok = board.radio->rx_probe && board.radio->rx_probe_diag && st.running &&
+-			seen_seq == pending_seq && st.listen_hz && !hear_req_hz &&
+-			!probe.requested && !probe.active && st.pcm != SPEC_PCM_OFF;
++		ok = probe_available() && st.running && seen_seq == pending_seq &&
++			st.listen_hz && playing_hz && !hear_req_hz && st.result != PROBE_ERROR;
+ 		if (ok) {
+-			probe.requested = true;
+-			st.result = PROBE_IDLE;
++			if (!st.manual && (st.result == PROBE_RUN || (st.result == PROBE_DONE && st.has_tone))) {
++				st.manual = true;	// promote the running or finished automatic search
++			} else if (!st.manual || (st.result == PROBE_DONE && !st.has_tone)) {
++				st.manual = true;
++				probe.requested = true;
++				probe.retry = false;
++				st.checking = false;
++				st.result = PROBE_RUN;
++				st.has_tone = false;
++				st.phase = st.index = st.matches = 0;
++				st.candidate = 0;
++			}
+ 		}
+ 	} else {
+-		ok = probe.requested || probe.active || st.result == PROBE_DONE;
+-		if (ok && !probe.requested && !probe.active)
+-			st.result = PROBE_IDLE;
+-		if (ok)
++		ok = st.manual;
++		if (ok) {
++			st.manual = false;
+ 			probe.requested = false;
++			probe.retry = probe.restart = probe.paused = false;
++			probe.attempted = true;
++			st.checking = false;
++			st.result = PROBE_IDLE;
++		}
+ 	}
+ 	taskEXIT_CRITICAL();
+ 	return ok;
+ }
+ 
++static void probe_new_signal(uint32_t now)
++{
++	if (st.manual)
++		return;
++	probe.audible_since = now;
++	probe.attempted = false;
++	probe.retry = probe.restart = probe.paused = false;
++	st.wait_s = 0;
++	st.result = PROBE_IDLE;
++	st.has_tone = st.checking = false;
++	st.index = st.phase = st.matches = 0;
++	st.candidate = 0;
++}
++
+ static bool probe_save_call(void)
+ {
+ 	rx_diag_t diag;
+@@ -78,13 +118,19 @@ static bool probe_diag_call(uint8_t stage, uint8_t op, uint16_t word, rx_diag_t
+ 	return ok;
+ }
+ 
++static bool probe_is_dcs(void)
++{
++	return probe.mode == M_DCS || probe.mode == M_DCS_VERIFY ||
++		(probe.mode == M_HINT && probe.hint_type != TONE_CTCSS);
++}
++
+ static bool probe_read_match(bool *match)
+ {
+ 	rx_diag_t d;
+ 	if (!probe_diag_call(RX_READ, RX_DIAG_FLAGS, 0, &d))
+ 		return false;
+ 	uint16_t flag = PROBE_FLAG_CTCSS2;
+-	if (probe.mode == M_DCS)
++	if (probe_is_dcs())
+ 		flag = (probe.candidate & RX_DIAG_DCS_INV) ? PROBE_FLAG_DCS_INV : PROBE_FLAG_DCS;
+ 	*match = (d.flags & flag) != 0;
+ 	return true;
+@@ -94,26 +140,61 @@ static void probe_stop(unsigned result, bool resume)
+ {
+ 	if (probe.active && !probe_restore_call())
+ 		result = PROBE_ERROR;
++	probe.active = false;
++	probe.restart = probe.paused = false;
+ 	taskENTER_CRITICAL();
+-	if (!probe.requested && result != PROBE_ERROR)
+-		result = PROBE_IDLE;
+-	probe.requested = probe.active = false;
++	probe.requested = result == PROBE_RUN || result == PROBE_WAIT;
++	if (result != PROBE_DONE && result != PROBE_WAIT)
++		st.manual = false;
++	st.checking = false;
+ 	if (result == PROBE_ERROR) {
++		st.last_hz = 0;
+ 		st.stage = probe.stage;
+ 		st.detail = probe.diag.detail;
+ 		st.fault = probe.diag.fault;
+ 		st.expected = probe.diag.expected;
+ 		st.actual = probe.diag.actual;
+ 	}
+-	st.tx_blocked = board.radio->css_unsafe();
++	st.tx_blocked = board.radio->css_unsafe && board.radio->css_unsafe();
+ 	st.result = result;
+ 	taskEXIT_CRITICAL();
+ 	if (resume && !board.radio->css_unsafe())
+ 		observe(true);
+ }
+ 
++static void probe_pause(void)
++{
++	if (probe.active && !probe_restore_call()) {
++		probe_stop(PROBE_ERROR, true);
++		return;
++	}
++	probe.active = false;
++	probe.restart = false;
++	probe.paused = true;
++	taskENTER_CRITICAL();
++	probe.requested = true;
++	st.checking = false;
++	st.tx_blocked = board.radio->css_unsafe && board.radio->css_unsafe();
++	st.result = PROBE_WAIT;
++	taskEXIT_CRITICAL();
++}
++
++static void probe_retry(void)
++{
++	probe.restart = true;
++	probe.retry = true;
++	taskENTER_CRITICAL();
++	st.checking = false;
++	st.result = PROBE_RUN;
++	taskEXIT_CRITICAL();
++}
++
+ static void probe_finish(bool has_tone, uint8_t type, uint16_t found, uint16_t center)
+ {
++	if (!has_tone && st.manual) {
++		probe_retry();
++		return;
++	}
+ 	taskENTER_CRITICAL();
+ 	st.has_tone = has_tone;
+ 	st.found_type = type;
+@@ -121,15 +202,23 @@ static void probe_finish(bool has_tone, uint8_t type, uint16_t found, uint16_t c
+ 	st.center = center;
+ 	taskEXIT_CRITICAL();
+ 	probe_stop(PROBE_DONE, true);
++	if (has_tone && st.result == PROBE_DONE) {
++		st.last_hz = st.listen_hz;
++		unsigned i = 0;
++		while (i + 1 < sizeof hints / sizeof *hints && hints[i].hz != st.listen_hz)
++			i++;
++		memmove(hints + 1, hints, i * sizeof *hints);
++		hints[0].hz = st.listen_hz;
++		hints[0].type = type;
++		hints[0].value = found;
++	}
+ }
+ 
+-static unsigned probe_nearest(uint32_t word, bool masked_only)
++static unsigned probe_nearest(uint32_t word)
+ {
+ 	unsigned best = 0;
+ 	uint32_t best_d = UINT32_MAX;
+ 	for (unsigned i = 0; i < TONES_CTCSS_COUNT; i++) {
+-		if (masked_only && !(probe.mask & (1ull << i)))
+-			continue;
+ 		uint32_t w = (uint32_t)tones_ctcss[i] * 10u;
+ 		uint32_t d = w > word ? w - word : word - w;
+ 		if (d < best_d) {
+@@ -140,19 +229,114 @@ static unsigned probe_nearest(uint32_t word, bool masked_only)
+ 	return best;
+ }
+ 
++static void probe_begin_dcs(void)
++{
++	probe.mode = M_DCS;
++	probe.index = 0;
++	probe.matches = 0;
++	probe.first = probe.last = 0;
++	probe.candidate = 0;
++	probe.step = 0;
++	taskENTER_CRITICAL();
++	st.phase = 5;
++	st.index = 0;
++	st.matches = 0;
++	st.candidate = 0;
++	st.has_tone = false;
++	st.checking = false;
++	taskEXIT_CRITICAL();
++}
++
++static void probe_begin_scan(uint8_t index)
++{
++	probe.mode = M_SCAN;
++	probe.index = index;
++	probe.matches = 0;
++	probe.first = probe.last = 0;
++	probe.step = 0;
++	taskENTER_CRITICAL();
++	st.phase = 0;
++	st.index = index;
++	st.matches = 0;
++	st.checking = false;
++	taskEXIT_CRITICAL();
++}
++
++static void probe_begin_group(void)
++{
++	probe.first = probe.index;
++	probe.matches = 1;
++	probe.mode = M_GROUP;
++	probe.index++;
++	probe.step = 0;
++	taskENTER_CRITICAL();
++	st.phase = 1;
++	st.matches = 1;
++	st.checking = true;
++	taskEXIT_CRITICAL();
++}
++
++static void probe_begin_refine(void)
++{
++	probe.last = probe.index < TONES_CTCSS_COUNT ? (uint8_t)(probe.index - 1u) : (uint8_t)(TONES_CTCSS_COUNT - 1u);
++	probe.mode = M_REF_LOW;
++	uint16_t first_word = (uint16_t)(tones_ctcss[probe.first] * 10u);
++	probe.lo = first_word > PROBE_LO_WORD + PROBE_EDGE_MARGIN ?
++		(uint16_t)(first_word - PROBE_EDGE_MARGIN) : PROBE_LO_WORD;
++	probe.hi = first_word;
++	probe.mid = (uint16_t)((probe.lo + probe.hi) / 2u);
++	probe.step = 0;
++	taskENTER_CRITICAL();
++	st.phase = 2;
++	st.index = probe.first;
++	st.checking = true;
++	taskEXIT_CRITICAL();
++}
++
+ static void probe_handle(bool match)
+ {
+-	if (probe.mode == M_DCS) {
++	if (probe.mode == M_HINT) {
+ 		if (match) {
++			taskENTER_CRITICAL();
++			st.matches = 1;
++			taskEXIT_CRITICAL();
++			if (probe.hint_type == TONE_CTCSS)
++				probe_finish(true, TONE_CTCSS, probe.hint_value, probe.hint_value);
++			else
++				probe_finish(true, probe.hint_type, probe.hint_value, 0);
++			return;
++		}
++		if (probe.hint_type == TONE_CTCSS) {
++			probe_begin_scan(0);
++			return;
++		}
++		probe_retry();
++		return;
++	}
++	if (probe.mode == M_DCS || probe.mode == M_DCS_VERIFY) {
++		if (match) {
++			if (probe.mode == M_DCS) {
++				probe.mode = M_DCS_VERIFY;
++				probe.step = 0;
++				taskENTER_CRITICAL();
++				st.checking = true;
++				taskEXIT_CRITICAL();
++				return;
++			}
+ 			bool inv = (probe.candidate & RX_DIAG_DCS_INV) != 0;
+ 			probe_finish(true, inv ? TONE_DCS_INV : TONE_DCS,
+ 				     (uint16_t)(probe.candidate & 0x07FFu), 0);
+ 			return;
+ 		}
++		if (probe.mode == M_DCS_VERIFY) {
++			probe.mode = M_DCS;
++			probe.step = 0;
++		}
+ 		probe.index++;
+ 		if (probe.index < 2u * TONES_DCS_COUNT) {
+ 			taskENTER_CRITICAL();
+ 			st.index = probe.index;
++			st.checking = false;
+ 			taskEXIT_CRITICAL();
+ 			probe.step = 0;
+ 			return;
+@@ -162,50 +346,36 @@ static void probe_handle(bool match)
+ 	}
+ 	if (probe.mode == M_SCAN) {
+ 		if (match) {
+-			probe.mask |= 1ull << probe.index;
+-			probe.matches++;
++			probe_begin_group();
++			if (probe.index >= TONES_CTCSS_COUNT)
++				probe_begin_refine();
++			return;
+ 		}
+ 		probe.index++;
+ 		if (probe.index < TONES_CTCSS_COUNT) {
+ 			taskENTER_CRITICAL();
+ 			st.index = probe.index;
+-			st.matches = probe.matches;
+ 			taskEXIT_CRITICAL();
+ 			probe.step = 0;
+ 			return;
+ 		}
+-		if (!probe.matches) {
+-			probe.mode = M_DCS;
+-			probe.index = 0;
+-			probe.matches = 0;
+-			probe.mask = 0;
+-			probe.candidate = 0;
+-			probe.step = 0;
++		probe_begin_dcs();
++		return;
++	}
++	if (probe.mode == M_GROUP) {
++		if (match) {
++			probe.matches++;
++			probe.index++;
+ 			taskENTER_CRITICAL();
+-			st.phase = 5;
+-			st.index = 0;
+-			st.matches = 0;
+-			st.candidate = 0;
+-			st.has_tone = false;
++			st.matches = probe.matches;
+ 			taskEXIT_CRITICAL();
++			if (probe.index >= TONES_CTCSS_COUNT)
++				probe_begin_refine();
++			else
++				probe.step = 0;
+ 			return;
+ 		}
+-		unsigned first = 0, last = TONES_CTCSS_COUNT - 1u;
+-		while (!(probe.mask & (1ull << first)))
+-			first++;
+-		while (!(probe.mask & (1ull << last)))
+-			last--;
+-		uint16_t first_word = (uint16_t)(tones_ctcss[first] * 10u);
+-		probe.lo = first_word > PROBE_LO_WORD + PROBE_EDGE_MARGIN ?
+-			(uint16_t)(first_word - PROBE_EDGE_MARGIN) : PROBE_LO_WORD;
+-		probe.hi = first_word;
+-		probe.mid = (uint16_t)((probe.lo + probe.hi) / 2u);
+-		probe.mode = M_REF_LOW;
+-		probe.step = 0;
+-		taskENTER_CRITICAL();
+-		st.phase = 2;
+-		st.index = (uint8_t)first;
+-		taskEXIT_CRITICAL();
++		probe_begin_refine();
+ 		return;
+ 	}
+ 	if (probe.mode == M_REF_LOW) {
+@@ -219,10 +389,7 @@ static void probe_handle(bool match)
+ 			return;
+ 		}
+ 		probe.lower_edge = probe.hi;
+-		unsigned last = TONES_CTCSS_COUNT - 1u;
+-		while (!(probe.mask & (1ull << last)))
+-			last--;
+-		uint16_t last_word = (uint16_t)(tones_ctcss[last] * 10u);
++		uint16_t last_word = (uint16_t)(tones_ctcss[probe.last] * 10u);
+ 		probe.lo = last_word;
+ 		probe.hi = last_word + PROBE_EDGE_MARGIN < PROBE_HI_WORD ?
+ 			(uint16_t)(last_word + PROBE_EDGE_MARGIN) : PROBE_HI_WORD;
+@@ -249,7 +416,7 @@ static void probe_handle(bool match)
+ 		probe.upper_edge = probe.lo;
+ 		uint32_t center_word = ((uint32_t)probe.lower_edge + probe.upper_edge + 1u) / 2u;
+ 		probe.center = (uint16_t)((center_word + 5u) / 10u);
+-		unsigned best = probe_nearest(center_word, false);
++		unsigned best = probe_nearest(center_word);
+ 		probe.found = tones_ctcss[best];
+ 		probe.verify_word = (uint16_t)(probe.found * 10u);
+ 		probe.mode = M_VERIFY;
+@@ -261,20 +428,27 @@ static void probe_handle(bool match)
+ 		taskEXIT_CRITICAL();
+ 		return;
+ 	}
+-	if (match) {
+-		probe_finish(true, TONE_CTCSS, probe.found, probe.center);
++	if (probe.mode == M_VERIFY) {
++		if (match) {
++			probe_finish(true, TONE_CTCSS, probe.found, probe.center);
++			return;
++		}
++		uint8_t next = (uint8_t)(probe.last + 1u);
++		if (next < TONES_CTCSS_COUNT)
++			probe_begin_scan(next);
++		else
++			probe_begin_dcs();
+ 		return;
+ 	}
+-	unsigned best = probe_nearest((uint32_t)probe.center * 10u, true);
+-	probe_finish(true, TONE_CTCSS, tones_ctcss[best], probe.center);
+ }
+ 
+-static void probe_step(uint32_t now, bool audible)
++static void probe_step(uint32_t now)
+ {
+-	if (!audible) {
+-		if (probe.active || probe.requested)
+-			probe_stop(PROBE_IDLE, false);
+-		return;
++	if (probe.restart) {
++		if (probe.active && !probe_restore_call())
++			goto error;
++		probe.active = false;
++		probe.restart = false;
+ 	}
+ 	if (!probe.active) {
+ 		observe(false);
+@@ -283,42 +457,81 @@ static void probe_step(uint32_t now, bool audible)
+ 			return;
+ 		}
+ 		probe.active = true;
+-		probe.mode = M_SCAN;
+-		probe.step = 0;
+-		probe.index = 0;
+-		probe.matches = 0;
+-		probe.mask = 0;
+-		probe.candidate = 0;
+-		probe.found = 0;
+-		probe.center = 0;
+-		probe.found_type = TONE_NONE;
+ 		rx_diag_t d;
+ 		if (!probe_diag_call(RX_PREP, RX_DIAG_PREPARE, 0, &d))
+ 			goto error;
++		uint8_t old_mode = probe.mode, old_index = probe.index, old_first = probe.first;
++		bool resume = probe.paused;
++		probe.paused = false;
++		probe.mode = M_SCAN;
++		probe.step = probe.index = probe.matches = probe.first = probe.last = 0;
++		probe.candidate = probe.found = probe.center = 0;
+ 		taskENTER_CRITICAL();
+-		st.phase = 0;
+-		st.index = 0;
+-		st.matches = 0;
+-		st.candidate = 0;
+-		st.found = 0;
+-		st.center = 0;
++		st.phase = st.index = st.matches = 0;
++		st.candidate = st.found = st.center = 0;
+ 		st.found_type = TONE_NONE;
+-		st.has_tone = false;
++		st.has_tone = st.checking = false;
+ 		st.result = PROBE_RUN;
+ 		taskEXIT_CRITICAL();
++		if (resume) {
++			// A new carrier restarts the unfinished local check; the cursor keeps its place.
++			if (old_mode == M_DCS || old_mode == M_DCS_VERIFY) {
++				probe.mode = M_DCS;
++				probe.index = old_index;
++				taskENTER_CRITICAL();
++				st.phase = 5;
++				st.index = old_index;
++				taskEXIT_CRITICAL();
++			} else if (old_mode == M_HINT) {
++				probe.mode = M_HINT;
++				probe.candidate = probe.hint_type == TONE_CTCSS ? (uint16_t)(probe.hint_value * 10u) :
++					(uint16_t)(probe.hint_value |
++						(probe.hint_type == TONE_DCS_INV ? RX_DIAG_DCS_INV : 0));
++				st.candidate = probe.candidate;
++			} else {
++				uint8_t start = old_mode == M_SCAN ? old_index : old_first;
++				probe.mode = M_SCAN;
++				probe.index = start < TONES_CTCSS_COUNT ? start : 0;
++				taskENTER_CRITICAL();
++				st.index = probe.index;
++				taskEXIT_CRITICAL();
++			}
++			return;
++		}
++		probe.hint_type = TONE_NONE;
++		probe.hint_value = 0;
++		if (!probe.retry) {
++			for (unsigned i = 0; i < sizeof hints / sizeof *hints; i++) {
++				if (!hints[i].hz || hints[i].hz != st.listen_hz)
++					continue;
++				probe.mode = M_HINT;
++				probe.hint_type = hints[i].type;
++				probe.hint_value = hints[i].value;
++				probe.candidate = hints[i].type == TONE_CTCSS ? (uint16_t)(hints[i].value * 10u) :
++					(uint16_t)(hints[i].value | (hints[i].type == TONE_DCS_INV ? RX_DIAG_DCS_INV : 0));
++				taskENTER_CRITICAL();
++				st.candidate = probe.candidate;
++				taskEXIT_CRITICAL();
++				break;
++			}
++		}
++		probe.retry = false;
+ 		return;
+ 	}
+ 	if (probe.step == 0) {
+ 		uint16_t word;
+-		uint8_t op = RX_DIAG_WRITE;
+-		if (probe.mode == M_SCAN)
++		uint8_t op = probe_is_dcs() ? RX_DIAG_DCS : RX_DIAG_WRITE;
++		if (probe.mode == M_SCAN || probe.mode == M_GROUP)
+ 			word = (uint16_t)(tones_ctcss[probe.index] * 10u);
+ 		else if (probe.mode == M_DCS) {
+ 			unsigned code_i = probe.index / 2u;
+ 			bool inv = (probe.index & 1u) != 0;
+ 			word = (uint16_t)(tones_dcs[code_i] | (inv ? RX_DIAG_DCS_INV : 0));
+-			op = RX_DIAG_DCS;
+-		} else if (probe.mode == M_VERIFY)
++		} else if (probe.mode == M_DCS_VERIFY)
++			word = probe.candidate;
++		else if (probe.mode == M_HINT)
++			word = probe.candidate;
++		else if (probe.mode == M_VERIFY)
+ 			word = probe.verify_word;
+ 		else
+ 			word = probe.mid;
+@@ -334,7 +547,7 @@ static void probe_step(uint32_t now, bool audible)
+ 		return;
+ 	}
+ 	if (probe.step == 1) {
+-		uint32_t settle = probe.mode == M_DCS ? PROBE_DCS_SETTLE_MS : PROBE_SETTLE_MS;
++		uint32_t settle = probe_is_dcs() ? PROBE_DCS_SETTLE_MS : PROBE_SETTLE_MS;
+ 		if (now - probe.since < settle)
+ 			return;
+ 		bool match;
+diff --git a/core/radio/spectrum.c b/core/radio/spectrum.c
+index b5a4ed1..34f4bf3 100644
+--- a/core/radio/spectrum.c
++++ b/core/radio/spectrum.c
+@@ -54,11 +54,14 @@ typedef struct {
+ 
+ static range_t bl[SPEC_BL_MAX], playing;
+ static uint8_t bl_n;
+-static bool skip_req;
++static range_t pressed, skip_req;
++static uint32_t pressed_hz, playing_hz;
++static bool clear_skips;
+ 
+ // Radio task only. A skipped range needs a quiet pass, not just a quiet point or elapsed time.
+ static range_t skipped[SPEC_BL_MAX];
+-static uint16_t observed, busy;
++static uint32_t skipped_ms[SPEC_BL_MAX], observed, busy;
++_Static_assert(SPEC_BL_MAX <= 32 && SPEC_POINTS_MAX <= UINT8_MAX, "spectrum index capacity");
+ static uint8_t skip_n, cur_bw = 0xFF;
+ static uint32_t loud_ms;
+ static bool first_pass, tuned;
+@@ -146,14 +149,26 @@ void spectrum_get(spec_state_t *s, uint8_t *out, uint16_t n)
+ 	taskEXIT_CRITICAL();
+ }
+ 
+-void spectrum_skip(void)
++void spectrum_skip_target(uint32_t marker)
+ {
+ 	taskENTER_CRITICAL();
+-	if (playing.lo != 0)
+-		skip_req = true;
++	pressed = playing;
++	pressed_hz = playing_hz ? playing_hz : marker;
+ 	taskEXIT_CRITICAL();
+ }
+ 
++uint32_t spectrum_skip(void)
++{
++	taskENTER_CRITICAL();
++	range_t band = pressed_hz ? pressed : playing;
++	uint32_t hz = pressed_hz ? pressed_hz : playing_hz;
++	pressed_hz = 0;
++	if (band.lo)
++		skip_req = band;
++	taskEXIT_CRITICAL();
++	return band.lo ? hz : 0;
++}
++
+ static bool overlaps(range_t a, range_t b, uint32_t margin)
+ {
+ 	if (a.hi < b.lo)
+@@ -170,26 +185,37 @@ static bool blacklisted(range_t band)
+ 	return false;
+ }
+ 
+-static bool add_ban(uint32_t hz, bool prefer_live)
++static uint32_t add_ban(uint32_t hz, bool prefer_live)
+ {
+ 	taskENTER_CRITICAL();
+-#if CONFIG_SPEC_CONFIRM
+-	if (prefer_live && playing.lo)
+-		hz = playing.lo;
+-	else
+-#endif
+-	if (prefer_live && st.listen_hz)
+-		hz = st.listen_hz;
++	range_t target = playing;
++	if (prefer_live) {
++		if (pressed_hz) {
++			hz = pressed_hz;
++			target = pressed;
++			pressed_hz = 0;
++		} else if (playing_hz) {
++			hz = playing_hz;
++		}
++	}
+ 	range_t band = { hz, hz };
+-	if (playing.lo && overlaps(playing, band, 0))
+-		band = playing;
+-	bool ok = blacklisted(band);
++	if (target.lo && overlaps(target, band, 0))
++		band = target;
++	bool ok = false;
++	for (unsigned i = 0; i < bl_n; i++) {
++		if (overlaps(bl[i], band, 0)) {
++			if (band.lo < bl[i].lo) bl[i].lo = band.lo;
++			if (band.hi > bl[i].hi) bl[i].hi = band.hi;
++			ok = true;
++			break;
++		}
++	}
+ 	if (!ok && bl_n < SPEC_BL_MAX) {
+ 		bl[bl_n++] = band;
+ 		ok = true;
+ 	}
+ 	taskEXIT_CRITICAL();
+-	return ok;
++	return ok ? hz : 0;
+ }
+ 
+ bool spectrum_blacklist(uint32_t hz)
+@@ -197,7 +223,7 @@ bool spectrum_blacklist(uint32_t hz)
+ 	return !hz || add_ban(hz, false);
+ }
+ 
+-bool spectrum_ban_current(uint32_t marker)
++uint32_t spectrum_ban_current(uint32_t marker)
+ {
+ 	return add_ban(marker, true);
+ }
+@@ -206,6 +232,8 @@ void spectrum_blacklist_clear(void)
+ {
+ 	taskENTER_CRITICAL();
+ 	bl_n = 0;
++	clear_skips = true;
++	skip_req.lo = pressed_hz = 0;
+ 	taskEXIT_CRITICAL();
+ }
+ 
+@@ -268,16 +296,10 @@ static void clear_band(void)
+ #endif
+ 	if (playing.lo) {
+ 		st.pos = last;	// resume beyond the whole run, even if the peak was at its start
+-		if (skip_req) {
+-			if (skip_n == SPEC_BL_MAX)
+-				skip_n--;
+-			skipped[skip_n] = playing;
+-			busy |= 1u << skip_n++;
+-		}
+ 	}
+ 	playing = (range_t){ 0, 0 };
++	playing_hz = 0;
+ 	st.listen_hz = 0;
+-	skip_req = false;
+ 	taskEXIT_CRITICAL();
+ }
+ 
+@@ -302,12 +324,53 @@ static void listen_end(void)
+ 	auto_muted = false;
+ }
+ 
+-static void finish_pass(void)
++static void take_skip(uint32_t now_ms)
++{
++	taskENTER_CRITICAL();
++	range_t band = skip_req;
++	skip_req.lo = 0;
++	if (clear_skips) {
++		clear_skips = false;
++		skip_n = 0;
++		observed = busy = 0;
++	}
++	taskEXIT_CRITICAL();
++	if (!band.lo)
++		return;
++	unsigned slot = 0;
++	for (unsigned i = 0; i < skip_n; i++) {
++		if (overlaps(skipped[i], band, 0)) {
++			skipped_ms[i] = now_ms;
++			busy |= 1u << i;
++			return;
++		}
++		if (now_ms - skipped_ms[i] > now_ms - skipped_ms[slot])
++			slot = i;
++	}
++	if (skip_n < SPEC_BL_MAX)
++		slot = skip_n++;
++	skipped[slot] = band;
++	skipped_ms[slot] = now_ms;
++	busy |= 1u << slot;
++}
++
++static bool suppressed(range_t band)
+ {
+-	uint8_t n = 0;
+ 	for (uint8_t i = 0; i < skip_n; i++)
+-		if (!((observed & ~busy) & (1u << i)))
++		if (overlaps(skipped[i], band, 0))
++			return true;
++	return false;
++}
++
++static void finish_pass(uint32_t now_ms)
++{
++	uint8_t n = 0;
++	for (uint8_t i = 0; i < skip_n; i++) {
++		if (now_ms - skipped_ms[i] < 30000u || !((observed & ~busy) & (1u << i))) {
++			skipped_ms[n] = skipped_ms[i];
+ 			skipped[n++] = skipped[i];
++		}
++	}
+ 	skip_n = n;
+ 	observed = busy = 0;
+ 	st.sweeps++;
+@@ -316,12 +379,17 @@ static void finish_pass(void)
+ static bool open_peak(range_t band, uint16_t peak, int16_t peak_dbm, uint32_t now_ms)
+ {
+ 	taskENTER_CRITICAL();
+-	bool play = seen_seq == pending_seq && !hear_req_hz && !skip_req && !blacklisted(band);
++	bool play = seen_seq == pending_seq && !hear_req_hz && !skip_req.lo && !blacklisted(band) && !suppressed(band);
+ 	if (play) {
+ 		playing = band;
++		playing_hz = point_hz(peak);
+ 		st.pos = peak;
+ 		st.listen_dbm = peak_dbm;
+ 		st.listen_hz = point_hz(peak);
++#if SPEC_RX_SCAN
++		st.last_hz = 0;
++		probe_new_signal(now_ms);
++#endif
+ #if CONFIG_SPEC_CONFIRM
+ 		caught = st.listen_hz;
+ 		gate.opened_ms = now_ms;
+@@ -348,9 +416,10 @@ static bool near_sq(const radio_status_t *s)
+ static bool start_check(range_t band, uint16_t peak, bool deferred)
+ {
+ 	taskENTER_CRITICAL();
+-	bool ok = seen_seq == pending_seq && !hear_req_hz && !skip_req && !blacklisted(band);
++	bool ok = seen_seq == pending_seq && !hear_req_hz && !skip_req.lo && !blacklisted(band) && !suppressed(band);
+ 	if (ok) {
+ 		playing = band;
++		playing_hz = point_hz(peak);
+ 		if (deferred)
+ 			last = cfg.points - 1u;
+ 	}
+@@ -415,7 +484,7 @@ static bool start_weak(void)
+ 		taskENTER_CRITICAL();
+ 		bool banned = blacklisted(point);
+ 		taskEXIT_CRITICAL();
+-		if (!banned) {
++		if (!banned && !suppressed(point)) {
+ 			best = (int)i;
+ 			break;
+ 		}
+@@ -444,7 +513,7 @@ static uint32_t advance(uint32_t now_ms)
+ #endif
+ 			p = 0;
+ 			if (!first_pass)
+-				finish_pass();
++				finish_pass(now_ms);
+ 			first_pass = false;
+ 		}
+ 		st.pos = p;
+@@ -491,7 +560,18 @@ void spectrum_begin(uint32_t now_ms)
+ 	cur_bw = 0xFF;
+ 	st.sweeps = 0;
+ 	st.listen_hz = 0;
+-	skip_req = false;
++#if SPEC_RX_SCAN
++	probe.requested = false;
++	probe.attempted = false;
++	probe.retry = probe.restart = false;
++	st.manual = st.checking = st.has_tone = false;
++	st.result = PROBE_IDLE;
++	st.wait_s = 0;
++	st.last_hz = 0;
++	st.phase = st.index = st.matches = 0;
++	st.candidate = 0;
++#endif
++	skip_req.lo = pressed_hz = 0;
+ 	skip_n = 0;
+ 	hear_req_hz = 0;
+ 	hearing_hz = 0;
+@@ -516,6 +596,13 @@ void spectrum_end(void)
+ #endif
+ 	if (st.listen_hz != 0)
+ 		listen_end();
++#if SPEC_RX_SCAN
++	probe_stop(PROBE_IDLE, false);
++	probe.requested = false;
++	probe.attempted = false;
++	st.manual = st.checking = false;
++	st.result = PROBE_IDLE;
++#endif
+ 	st.running = false;
+ 	__atomic_store_n(&receiver_owned, false, __ATOMIC_RELEASE);
+ 	cur_bw = 0xFF;
+@@ -525,6 +612,7 @@ uint32_t spectrum_run(uint32_t now_ms)
+ {
+ 	if (!st.running)
+ 		return 100;
++	take_skip(now_ms);
+ 	if (seen_seq != pending_seq) {
+ 		restart();
+ 		return advance(now_ms);
+@@ -537,7 +625,7 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		} else {
+ 			bool stop;
+ 			taskENTER_CRITICAL();
+-			stop = skip_req || blacklisted(playing);
++			stop = suppressed(playing) || blacklisted(playing);
+ 			taskEXIT_CRITICAL();
+ 			if (stop) {
+ 				clear_band();
+@@ -619,30 +707,56 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		if (audible)
+ 			loud_ms = now_ms;
+ 		taskENTER_CRITICAL();
+-		bool stop = skip_req || blacklisted(playing);
++		bool stop = suppressed(playing) || blacklisted(playing);
+ 		taskEXIT_CRITICAL();
+ 
++		bool pinned = false;
+ #if SPEC_RX_SCAN
+-		if (!stop && probe.requested && !auto_muted) {
+-			probe_step(now_ms, audible);
+-			return SPEC_LISTEN_POLL_MS;
++		pinned = st.manual;
++		if (!stop && !audible) {
++			if (st.manual) {
++				if (st.result == PROBE_RUN && (probe.active || probe.requested))
++					probe_pause();
++			} else if (probe.active || probe.requested || st.result == PROBE_RUN) {
++				probe_stop(PROBE_IDLE, false);
++				probe.attempted = true;
++			} else if (st.result == PROBE_DONE) {
++				st.result = PROBE_IDLE;
++			}
++		} else if (!stop && !st.manual && probe.active && !probe.requested) {
++			probe_stop(PROBE_IDLE, false);
+ 		}
+-		if (!stop && (probe.active || probe.requested))
+-			probe_stop(PROBE_IDLE, !auto_muted);
+-		if (!audible && st.result == PROBE_DONE)
+-			st.result = PROBE_IDLE;
+ #endif
+-		if (stop || (!audible && now_ms - loud_ms >= quiet_hold())) {
++		if (stop || (!pinned && !audible && now_ms - loud_ms >= quiet_hold())) {
+ 			listen_end();
+ 			return advance(now_ms);
+ 		}
+ 		if (audible == auto_muted) {
+ 			auto_muted = !audible;
+ 			speaker(audible);
++#if SPEC_RX_SCAN
++			if (audible && !st.manual && st.result != PROBE_ERROR)
++				probe_new_signal(now_ms);
++			if (!audible && !st.manual && st.result == PROBE_DONE)
++				st.result = PROBE_IDLE;
++#endif
+ #if CONFIG_SPEC_OBSERVE
+ 			observe(audible);
+ #endif
+ 		}
++#if SPEC_RX_SCAN
++		if (audible && !st.manual && !probe.attempted && probe_available()) {
++			uint32_t age = now_ms - probe.audible_since;
++			st.wait_s = age < 5000u ? age / 1000u : 5;
++			if (age >= 5000u)
++				probe.requested = true;
++		}
++		if (audible && probe.requested) {
++			probe.attempted = true;
++			probe_step(now_ms);
++			return SPEC_LISTEN_POLL_MS;
++		}
++#endif
+ #if CONFIG_SPEC_OBSERVE
+ 		if (audible)
+ 			poll_tones();
+diff --git a/core/radio/spectrum.h b/core/radio/spectrum.h
+index 5810167..8dfeb26 100644
+--- a/core/radio/spectrum.h
++++ b/core/radio/spectrum.h
+@@ -7,7 +7,9 @@
+ // blacklisted are swept but never stopped on.
+ // CONFIG_SPEC_CONFIRM keeps the fast survey and catch marker. Eligible peaks need two fresh reads before FM
+ // opens; near-SQ noisy peaks and weak FM peaks get a deferred check. Short signals use a shorter quiet hold.
+-// CONFIG_SPEC_OBSERVE labels the audible automatic FM copy only; no tone ever gates audio.
++// Short SK2 skips a target for 30 s and until quiet; long SK2 bans it (up to 32). Dense windows share columns.
++// CONFIG_SPEC_OBSERVE labels the audible automatic FM copy only; no tone ever gates audio. With SPEC_RX_SCAN,
++// the same search runs automatically after 5 s of audible FM and in the long-7 manual panel.
+ // The UI task sets the range and reads the levels; the radio task runs the sweep (spectrum_run) with the board in FM,
+ // tuning only the RF chip's frequency between points (hal_radio_t.sweep_tune).
+ #ifndef RADIO_SPECTRUM_H
+@@ -18,14 +20,14 @@
+ 
+ #if SPEC_RX_SCAN
+ bool spectrum_probe(bool start);
+-enum { PROBE_IDLE, PROBE_RUN, PROBE_DONE, PROBE_ERROR };
++enum { PROBE_IDLE, PROBE_RUN, PROBE_DONE, PROBE_ERROR, PROBE_WAIT };
+ enum { RX_SAVE, RX_PREP, RX_WRITE, RX_READ, RX_RESTORE };
+ #endif
+ void spectrum_screen(bool active);
+ bool spectrum_consume_ptt(bool down);
+ 
+-#define SPEC_POINTS_MAX		160	// one point per column on a 160 px panel
+-#define SPEC_BL_MAX		16	// blacklisted frequencies
++#define SPEC_POINTS_MAX		240	// dense windows share display columns
++#define SPEC_BL_MAX		32	// blacklisted frequencies
+ #define SPEC_LVL_NONE		0u	// a level not read: out of band, or not swept yet
+ #define SPEC_LISTEN_POLL_MS	25	// while listening, the signal is read this often
+ 
+@@ -60,7 +62,9 @@ typedef struct {
+ 	bool tx_blocked;
+ 	uint8_t index, matches, found_type;
+ 	uint16_t candidate, found, center;
+-	bool has_tone;
++	bool has_tone, manual, checking;
++	uint8_t wait_s;
++	uint32_t last_hz;
+ #endif
+ 	int16_t gpio_edges; // -1: no samples, -2: filling, -3/-4: low/high, positive: transitions per 500 ms
+ 	uint8_t pcm, losses; // Zero PCM state releases the diagnostic row.
+@@ -95,9 +99,10 @@ void spectrum_noise_limits(unsigned open, unsigned hold);
+ // UI only: consume the latest automatic catch, even if its hold has already ended.
+ uint32_t spectrum_take_catch(void);
+ #endif
+-// UI task: leave the automatic listen band until a quiet sweep. Long SK2 bans the live band or marker.
+-void spectrum_skip(void);
+-bool spectrum_ban_current(uint32_t marker);
++// Snapshot on key down. Skip for at least 30 s and until quiet; ban until cleared. Return target Hz or zero.
++void spectrum_skip_target(uint32_t marker);
++uint32_t spectrum_skip(void);
++uint32_t spectrum_ban_current(uint32_t marker);
+ // UI task: hear hz for as long as it is asked (the UI's SK1, held, with the knob moving it): the sweep stops there and the
+ // speaker opens. spectrum_hear_stop gives the sweep back, from the point it was at. Any frequency the board can tune
+ void spectrum_hear(uint32_t hz);
+diff --git a/core/ui/spectrum_window.h b/core/ui/spectrum_window.h
+index 549d6d5..691ddba 100644
+--- a/core/ui/spectrum_window.h
++++ b/core/ui/spectrum_window.h
+@@ -5,6 +5,31 @@
+ 
+ static const uint32_t spec_steps[] = { 5000, 6250, 10000, 12500, 25000, 50000, 100000, 250000, 500000, 1000000 };
+ #define SPEC_STEP_COUNT (sizeof spec_steps / sizeof spec_steps[0])
++#define SPEC_COLUMNS 160
++
++// Sparse windows stretch each sample. Dense windows assign every sample to floor(i * width / n).
++static inline int spec_column(int i, int n)
++{
++	return (i * SPEC_COLUMNS + (n < SPEC_COLUMNS ? n - 1 : 0)) / n;
++}
++
++static inline int spec_column_end(int i, int n)
++{
++	return n > SPEC_COLUMNS ? spec_column(i, n) + 1 : spec_column(i + 1, n);
++}
++
++static inline uint8_t spec_column_level(const uint8_t *levels, int x, int n)
++{
++	if (n <= SPEC_COLUMNS)
++		return levels[x * n / SPEC_COLUMNS];
++	int first = (x * n + SPEC_COLUMNS - 1) / SPEC_COLUMNS;
++	int end = ((x + 1) * n + SPEC_COLUMNS - 1) / SPEC_COLUMNS;
++	uint8_t best = levels[first];
++	for (int i = first + 1; i < end; i++)
++		if (levels[i] > best)
++			best = levels[i];
++	return best;
++}
+ 
+ typedef struct {
+ 	uint32_t start;
+@@ -124,14 +149,23 @@ static inline bool spec_fit(spec_window_t *w, uint32_t end)
+ 	if (end <= w->start)
+ 		return false;
+ 	uint32_t span = end - w->start;
+-	for (uint8_t i = w->step; i < SPEC_STEP_COUNT; i++) {
++	// Prefer the finest exact grid even after a coarser preset. For off-grid ends keep rounding up.
++	uint8_t fit = SPEC_STEP_COUNT;
++	for (uint8_t i = 0; i < SPEC_STEP_COUNT; i++) {
+ 		uint32_t step = spec_steps[i];
+-		if (span <= step * (SPEC_POINTS_MAX - 1u)) {
+-			spec_resize(w, i, (uint16_t)(2u + (span - 1u) / step));
+-			return true;
++		if (span > step * (SPEC_POINTS_MAX - 1u))
++			continue;
++		if (span % step == 0) {
++			fit = i;
++			break;
+ 		}
++		if (fit == SPEC_STEP_COUNT && i >= w->step)
++			fit = i;
+ 	}
+-	return false;
++	if (fit == SPEC_STEP_COUNT)
++		return false;
++	spec_resize(w, fit, (uint16_t)(2u + (span - 1u) / spec_steps[fit]));
++	return true;
+ }
+ 
+ // Prefer the exact start. Only shift it when even two points would not fit.
+diff --git a/core/ui/ui_spectrum.c b/core/ui/ui_spectrum.c
+index 7e3d69d..724ad0d 100644
+--- a/core/ui/ui_spectrum.c
++++ b/core/ui/ui_spectrum.c
+@@ -7,12 +7,13 @@
+ //   1 / 7         step up / down          2 / 8       points up / down (keep start and nearest marker)
+ //   3 / 9         next / previous preset  4           speed (the settle time per point)
+ //   5             start then optional end (MHz, * decimal, OK or # accepts; empty OK or Back skips end)
+-//   long 7        CTCSS/DCS search on automatic FM playback; Back cancels/exits
++//   long 7        CTCSS/DCS search panel: keeps waiting across signal loss; Back cancels/exits
+ //   6             filter 12.5 / 25 kHz    0           listen on / off (stop and play over the threshold)
+ //   * / #         threshold up / down     OK, PTT     to the VFO on the frequency played, else the marker
+ //   long OK       marker to the peak      SK1 (held)  hear the marker's frequency, the knob moving it
+-//   SK2           skip the playing band until quiet; long SK2 bans the band (else the marker); long 0 clears bans
++//   SK2           skip the target band for 30 s and until quiet; long SK2 bans it; long 0 clears bans/skips
+ //   long 6        identify playing frequency or marker (2 s per DMR/P25 profile); Back stops and resumes sweep
++//   CSS row       automatic search after 5 s of audible FM; never gates audio or pins the frequency
+ //   cyan ticks    last eight confirmed digital frequencies this visit; exact target shows mode and CC/NAC/RAN
+ //   CONFIG_SPEC_CONFIRM: 3 ms initial survey, automatic FM catches pin the marker until moved or replaced
+ //   Back          leave (the channel comes back)
+@@ -33,12 +34,17 @@
+ #include "radio/monitor_cw.h"	// the modes the Frequency Scan probes
+ #endif
+ 
+-#define W		160
++#define W		SPEC_COLUMNS
+ #define Y_INFO		9
+ #define Y_GRAPH		18
+ #define H_GRAPH		48
+ #define Y_SCALE		(Y_GRAPH + H_GRAPH)
++#if SPEC_RX_SCAN
++#define Y_CSS		(Y_SCALE + 8)
++#define Y_WF		(Y_CSS + 8)
++#else
+ #define Y_WF		(Y_SCALE + 8)
++#endif
+ #define WF_ROWS		(128 - Y_WF)
+ #define DBM_TOP		(-40)
+ #define DBM_BOTTOM	(-130)
+@@ -47,7 +53,7 @@
+ #include "board.h"
+ #include "spectrum_window.h"
+ 
+-static const uint8_t points_tab[] = { 16, 20, 32, 40, 80, 160 };
++static const uint8_t points_tab[] = { 16, 20, 32, 40, 80, 160, 203, 240 };
+ static const uint8_t settle_tab[] = { 3, 5, 8, 12, 20 };
+ typedef struct {
+ 	const char *name;
+@@ -55,7 +61,8 @@ typedef struct {
+ } preset_t;
+ static const preset_t presets[] = {
+ 	{ "2m", 144000000, 146000000 }, { "Rail", 151700000, 156000000 }, { "Sea", 156000000, 162025000 },
+-	{ "VHF", 136000000, 174000000 }, { "LPD", 433075000, 434775000 }, { "70cm", 430000000, 440000000 },
++	{ "VHF", 136000000, 174000000 }, { "LPD", 433075000, 434775000 },
++	{ "433.075-435.600", 433075000, 435600000 }, { "70cm", 430000000, 440000000 },
+ 	{ "PMR", 446000000, 446200000 }, { "450", 450000000, 470000000 }, { "UHF", 400000000, 480000000 },
+ };
+ #define N(a)	(sizeof(a) / sizeof((a)[0]))
+@@ -87,6 +94,7 @@ static uint32_t sweeps_seen;
+ static uint8_t wf[WF_ROWS][W / 2];	// 4 bits a pixel, the newest row first
+ static uint8_t wf_rows;
+ static char entry[12];
++static char skip_msg[32];
+ static enum { ENTRY_NONE, ENTRY_START, ENTRY_END } entering;
+ 
+ static uint16_t points(void) { return window.count; }
+@@ -213,6 +221,7 @@ static int dbm_y(int16_t dbm)
+ #define C_BLACK		RGB565(0, 0, 0)
+ #define C_GRID		RGB565(48, 48, 48)
+ #define C_CYAN		RGB565(0, 210, 230)
++#define C_GREEN		RGB565(0, 210, 0)
+ #define C_YELLOW	RGB565(255, 220, 0)
+ #define C_ORANGE	RGB565(255, 120, 0)
+ #define C_RED		RGB565(255, 0, 0)
+@@ -221,7 +230,7 @@ static int dbm_y(int16_t dbm)
+ static color_t wf_color(uint8_t i)
+ {
+ 	static const color_t pal[WF_LEVELS] = {
+-		C_BLACK, RGB565(0, 0, 140), RGB565(0, 90, 255), C_CYAN, RGB565(0, 210, 0), C_YELLOW, C_ORANGE, C_RED,
++		C_BLACK, RGB565(0, 0, 140), RGB565(0, 90, 255), C_CYAN, C_GREEN, C_YELLOW, C_ORANGE, C_RED,
+ 	};
+ 	return pal[i < WF_LEVELS ? i : WF_LEVELS - 1];
+ }
+@@ -236,10 +245,10 @@ static void wf_push(void)
+ 			floor = lvl[i];
+ 	memmove(wf[1], wf[0], sizeof wf - sizeof wf[0]);
+ 	for (uint16_t x = 0; x < W; x++) {
+-		uint16_t i = (uint16_t)(x * n / W);
++		uint8_t level = spec_column_level(lvl, x, n);
+ 		uint8_t c = 0;
+-		if (i < n && lvl[i] != SPEC_LVL_NONE) {
+-			int v = (lvl[i] - floor) * (WF_LEVELS - 1) / WF_RANGE_DB;
++		if (level != SPEC_LVL_NONE) {
++			int v = (level - floor) * (WF_LEVELS - 1) / WF_RANGE_DB;
+ 			c = (uint8_t)(v > WF_LEVELS - 1 ? WF_LEVELS - 1 : v);
+ 		}
+ 		uint8_t *p = &wf[0][x / 2u];
+@@ -264,13 +273,18 @@ bool ui_spectrum_tick(void)
+ 	}
+ #endif
+ 	// STOP may still own RX when the screen returns. Retry until the sweep acknowledges.
+-#if CONFIG_SPEC_OBSERVE
++#if SPEC_RX_SCAN
++	bool had_rx = ss.listen_hz || ss.manual;
++	uint32_t last_hz = ss.last_hz;
++#elif CONFIG_SPEC_OBSERVE
+ 	bool had_row = ss.pcm != SPEC_PCM_OFF;
+ #endif
+ 	spectrum_get(&ss, lvl, points());
+ #if CONFIG_SPEC_CONFIRM
+ 	bool changed = catch_peak();
+-#if CONFIG_SPEC_OBSERVE
++#if SPEC_RX_SCAN
++	changed |= had_rx || ss.manual || last_hz != ss.last_hz;
++#elif CONFIG_SPEC_OBSERVE
+ 	changed |= had_row && !ss.pcm;
+ #endif
+ #endif
+@@ -414,10 +428,9 @@ static void draw_info(void)
+ 	gfx_text(&font_5x8, 0, Y_INFO, buf, ui_col.dim);
+ }
+ 
+-// Inverse of floor(x * n / W) used by the waterfall.
+-static int column(int i, int n)
++static int column_center(int i, int n)
+ {
+-	return (i * W + n - 1) / n;
++	return (spec_column(i, n) + spec_column_end(i, n)) / 2;
+ }
+ 
+ static void draw_graph(void)
+@@ -428,33 +441,36 @@ static void draw_graph(void)
+ 		for (int x = 0; x < W; x += 4)
+ 			gfx_pixel(x, dbm_y((int16_t)d), C_GRID);
+ 	int sq_y = dbm_y(sq_dbm);
+-	for (uint16_t i = 0; i < n; i++) {
+-		if (lvl[i] == SPEC_LVL_NONE)
++	for (int i = 0; i < n && i < W; i++) {
++		int x = n > W ? i : spec_column(i, n);
++		uint8_t level = spec_column_level(lvl, x, n);
++		if (level == SPEC_LVL_NONE)
+ 			continue;
+-		int y = dbm_y(spec_lvl_dbm(lvl[i]));
+-		int x = column(i, n), cw = column(i + 1, n) - x;
++		int y = dbm_y(spec_lvl_dbm(level));
++		int cw = n > W ? 1 : spec_column_end(i, n) - x;
+ 		gfx_fill(x, y, cw > 2 ? cw - 1 : cw, Y_GRAPH + H_GRAPH - y,
+-			 spec_lvl_dbm(lvl[i]) >= sq_dbm ? C_YELLOW : C_CYAN);
++			 spec_lvl_dbm(level) >= sq_dbm ? C_YELLOW : C_CYAN);
+ 	}
+ 	for (int x = 0; x < W; x += 3)	// the threshold, dashed: red while listening is on
+-		gfx_hline(x, sq_y, 2, listen ? C_RED : C_GRID);
++		gfx_hline(x, sq_y, x + 2 > W ? W - x : 2, listen ? C_RED : C_GRID);
+ 	uint16_t index = selected();
+-	int mx = (column(index, n) + column(index + 1, n)) / 2;
++	int mx = column_center(index, n);
+ 	int height = H_GRAPH;
+-	if (column(index + 1, n) - column(index, n) == 1 && lvl[index])
+-		height = dbm_y(spec_lvl_dbm(lvl[index])) - Y_GRAPH;
++	uint8_t level = spec_column_level(lvl, mx, n);
++	if (spec_column_end(index, n) - spec_column(index, n) == 1 && level)
++		height = dbm_y(spec_lvl_dbm(level)) - Y_GRAPH;
+ 	if (height > 0)
+ 		gfx_vline(mx, Y_GRAPH, height, C_WHITE);
+ #if CONFIG_MONITOR_SCAN
+ 	for (unsigned i = 0; i < N(ids.recent); ++i) {
+ 		int j = spec_id_index(window, ids.recent[i].hz);
+ 		if (j >= 0)
+-			gfx_vline(column(j, n) + (column(j + 1, n) - column(j, n)) / 2, Y_GRAPH, 5, C_CYAN);
++			gfx_vline(column_center(j, n), Y_GRAPH, 5, C_CYAN);
+ 	}
+ #endif
+ 	if (ss.running && ss.pos < n) {
+-		int x = column(ss.pos, n);
+-		gfx_hline(x, Y_GRAPH + H_GRAPH - 1, column(ss.pos + 1, n) - x, C_ORANGE);
++		int x = spec_column(ss.pos, n);
++		gfx_hline(x, Y_GRAPH + H_GRAPH - 1, spec_column_end(ss.pos, n) - x, C_ORANGE);
+ 	}
+ }
+ 
+@@ -464,7 +480,7 @@ static void draw_scale(void)
+ 	sbuf_t b;
+ 	gfx_fill(0, Y_SCALE, W, 8, ui_col.bg);
+ #if SPEC_RX_SCAN
+-	if (held && ss.running && ss.listen_hz && !hearing && !entering && !ui_st.toast && probe_diff_error()) {
++	if (held && ss.running && ss.listen_hz && !hearing && !entering && probe_diff_error()) {
+ 		sb_init(&b, buf, sizeof buf);
+ 		sb_str(&b, "EXP:");
+ 		sb_hex(&b, ss.expected, 4);
+@@ -475,7 +491,7 @@ static void draw_scale(void)
+ 	}
+ #endif
+ 	sb_init(&b, buf, sizeof buf);
+-#if CONFIG_SPEC_OBSERVE
++#if CONFIG_SPEC_OBSERVE && !SPEC_RX_SCAN
+ 	if (held && ss.running && ss.listen_hz && ss.pcm && !hearing && !entering) {
+ 		sb_str(&b, "GPIO:");
+ 		if (ss.gpio_edges > 0)
+@@ -544,16 +560,45 @@ static void draw_probe_diag(void)
+ 	sbuf_t b;
+ 	gfx_clear(ui_col.bg);
+ 	const char *title;
+-	if (ss.result == PROBE_RUN)
++	if (ss.result == PROBE_WAIT)
++		title = "CTCSS/DCS search";
++	else if (ss.result == PROBE_RUN)
+ 		title = ss.phase == 5 ? "DCS search" : "CTCSS search";
+ 	else if (ss.has_tone)
+ 		title = ss.found_type == TONE_CTCSS ? "CTCSS search" : "DCS search";
+ 	else
+ 		title = "CTCSS/DCS search";
+ 	gfx_text(&font_5x8, 0, 0, title, C_CYAN);
++	uint32_t hz = ss.listen_hz ? ss.listen_hz : marker_hz();
+ 	sb_init(&b, buf, sizeof buf);
+-	if (ss.result == PROBE_RUN) {
++	sb_mhz(&b, hz, 5);
++	sb_str(&b, " MHz");
++	gfx_text(&font_5x8, 0, 12, buf, ui_col.fg);
++	sb_init(&b, buf, sizeof buf);
++	if (ss.result == PROBE_WAIT) {
++		sb_str(&b, "Waiting signal...");
++		gfx_text(&font_5x8, 0, 24, buf, C_YELLOW);
++		sb_init(&b, buf, sizeof buf);
+ 		if (ss.phase == 5) {
++			sb_str(&b, "DCS ");
++			sb_u32(&b, ss.index + 1u, 1);
++			sb_str(&b, "/208");
++		} else {
++			sb_str(&b, "Scan ");
++			sb_u32(&b, ss.index + 1u, 1);
++			sb_str(&b, "/50");
++		}
++		gfx_text(&font_5x8, 0, 36, buf, ui_col.dim);
++		sb_init(&b, buf, sizeof buf);
++		sb_str(&b, "Back=cancel");
++		gfx_text(&font_5x8, 0, 48, buf, ui_col.dim);
++		return;
++	}
++	if (ss.result == PROBE_RUN) {
++		if (ss.checking) {
++			sb_str(&b, "Check ");
++			probe_candidate(&b);
++		} else if (ss.phase == 5) {
+ 			sb_str(&b, "DCS ");
+ 			sb_u32(&b, ss.index + 1u, 1);
+ 			sb_str(&b, "/208 ");
+@@ -572,7 +617,7 @@ static void draw_probe_diag(void)
+ 			}
+ 			probe_candidate(&b);
+ 		}
+-		gfx_text(&font_5x8, 0, 12, buf, ui_col.fg);
++		gfx_text(&font_5x8, 0, 24, buf, ui_col.fg);
+ 		sb_init(&b, buf, sizeof buf);
+ 		if (ss.phase == 5) {
+ 			sb_str(&b, "208 candidates");
+@@ -581,10 +626,10 @@ static void draw_probe_diag(void)
+ 			if (ss.matches)
+ 				sb_u32(&b, ss.matches, 1);
+ 		}
+-		gfx_text(&font_5x8, 0, 24, buf, ui_col.dim);
++		gfx_text(&font_5x8, 0, 36, buf, ui_col.dim);
+ 		sb_init(&b, buf, sizeof buf);
+ 		sb_str(&b, "Back=cancel");
+-		gfx_text(&font_5x8, 0, 44, buf, ui_col.dim);
++		gfx_text(&font_5x8, 0, 48, buf, ui_col.dim);
+ 		return;
+ 	}
+ 	if (ss.has_tone) {
+@@ -592,7 +637,7 @@ static void draw_probe_diag(void)
+ 		probe_tone(&b, ss.found_type, ss.found);
+ 		if (ss.found_type == TONE_CTCSS)
+ 			sb_str(&b, " Hz");
+-		gfx_text(&font_5x8, 0, 12, buf, C_CYAN);
++		gfx_text(&font_5x8, 0, 24, buf, C_GREEN);
+ 		sb_init(&b, buf, sizeof buf);
+ 		if (ss.found_type == TONE_CTCSS) {
+ 			sb_str(&b, "center ");
+@@ -601,21 +646,74 @@ static void draw_probe_diag(void)
+ 		} else {
+ 			sb_str(&b, "DCS code");
+ 		}
+-		gfx_text(&font_5x8, 0, 24, buf, ui_col.dim);
++		gfx_text(&font_5x8, 0, 36, buf, ui_col.dim);
+ 	} else {
+-		gfx_text(&font_5x8, 0, 12, "No sub-audio tone", ui_col.warn);
+-		gfx_text(&font_5x8, 0, 24, "CTCSS+DCS checked", ui_col.dim);
++		gfx_text(&font_5x8, 0, 24, "No sub-audio tone", ui_col.warn);
++		gfx_text(&font_5x8, 0, 36, "CTCSS+DCS checked", ui_col.dim);
+ 	}
+ 	sb_init(&b, buf, sizeof buf);
+ 	sb_str(&b, ss.tx_blocked ? "Done Back=exit TX:LOCK" : "Done Back=exit TX:FREE");
+-	gfx_text(&font_5x8, 0, 44, buf, ss.tx_blocked ? ui_col.warn : ui_col.dim);
++	gfx_text(&font_5x8, 0, 48, buf, ss.tx_blocked ? ui_col.warn : ui_col.dim);
++}
++
++static void draw_css(void)
++{
++	char buf[40];
++	sbuf_t b;
++	sb_init(&b, buf, sizeof buf);
++	gfx_fill(0, Y_CSS, W, 8, ui_col.bg);
++	color_t c = ui_col.dim;
++	if (ss.listen_hz && ss.result == PROBE_RUN) {
++		sb_str(&b, "CSS: ");
++		if (ss.checking) {
++			sb_str(&b, "Check ");
++			probe_candidate(&b);
++			c = C_CYAN;
++		} else if (ss.phase == 5) {
++			sb_str(&b, "DCS ");
++			sb_u32(&b, ss.index + 1u, 1);
++			sb_str(&b, "/208 ");
++			probe_candidate(&b);
++			c = C_YELLOW;
++		} else {
++			sb_str(&b, "Scan ");
++			sb_u32(&b, ss.index + 1u, 1);
++			sb_str(&b, "/50 ");
++			probe_candidate(&b);
++			c = C_YELLOW;
++		}
++	} else if (ss.listen_hz && ss.result == PROBE_DONE && ss.has_tone) {
++		sb_str(&b, "CSS: ");
++		probe_tone(&b, ss.found_type, ss.found);
++		if (ss.found_type == TONE_CTCSS)
++			sb_str(&b, " Hz");
++		c = C_GREEN;
++	} else if (ss.listen_hz && ss.result == PROBE_DONE) {
++		sb_str(&b, "CSS: None");
++		c = ui_col.warn;
++	} else if (ss.listen_hz && ss.wait_s) {
++		sb_str(&b, "CSS: Wait ");
++		sb_u32(&b, ss.wait_s, 1);
++		sb_str(&b, "/5s");
++	} else if (ss.last_hz && ss.found_type != TONE_NONE) {
++		sb_str(&b, "Last ");
++		sb_mhz(&b, ss.last_hz, 4);
++		sb_chr(&b, ' ');
++		probe_tone(&b, ss.found_type, ss.found);
++		if (ss.found_type == TONE_CTCSS)
++			sb_str(&b, "Hz");
++		c = C_CYAN;
++	} else {
++		sb_str(&b, "CSS: --");
++	}
++	gfx_text(&font_5x8, 0, Y_CSS, buf, c);
+ }
+ #endif
+ 
+ static void spectrum_draw(void)
+ {
+ #if SPEC_RX_SCAN
+-	if (ss.result == PROBE_RUN || ss.result == PROBE_DONE) {
++	if (ss.manual && (ss.result == PROBE_RUN || ss.result == PROBE_DONE || ss.result == PROBE_WAIT)) {
+ 		draw_probe_diag();
+ 		return;
+ 	}
+@@ -625,6 +723,9 @@ static void spectrum_draw(void)
+ 	draw_info();
+ 	draw_graph();
+ 	draw_scale();
++#if SPEC_RX_SCAN
++	draw_css();
++#endif
+ 	draw_waterfall();
+ }
+ 
+@@ -813,6 +914,10 @@ bool ui_spectrum_key(const input_event_t *ev)
+ 		return true;
+ 	}
+ 	if (ev->action == ACT_MONITOR) {	// SK1: hear the marker's frequency while the key is down, like a monitor key
++#if SPEC_RX_SCAN
++		if (ss.manual)
++			return true;
++#endif
+ 		if (ev->gesture == GESTURE_DOWN && !entering) {
+ 			hearing = true;
+ 			spectrum_hear(marker_hz());
+@@ -832,16 +937,22 @@ bool ui_spectrum_key(const input_event_t *ev)
+ 			spectrum_get(&ss, lvl, points());
+ 			if (ss.listen_hz) {
+ 				pinned = ss.listen_hz;
+-				marker = (pinned - start_hz()) / step_hz();
++				marker = (uint16_t)((pinned - start_hz()) / step_hz());
+ 			}
+ 			ui_dirty();
+ 		}
+ 		return true;
+ 	}
+ 	if (ev->action == ACT_BACK && ev->gesture == GESTURE_PRESS && spectrum_probe(false)) {
++		spectrum_get(&ss, lvl, points());
+ 		ui_dirty();
+ 		return true;
+ 	}
++	if (ss.manual) {
++		if (ev->action == ACT_SELECT && ev->gesture == GESTURE_PRESS)
++			capture();
++		return true;
++	}
+ #endif
+ 	if (ev->action == ACT_ENC_STEP) {
+ 		uint32_t before = start_hz();
+@@ -873,13 +984,35 @@ bool ui_spectrum_key(const input_event_t *ev)
+ 		return true;
+ 	case ACT_AB:		// SK2: skip
+ 		if (press) {
+-			spectrum_skip();
+-			ui_toast("Skip");
++			spectrum_skip_target(marker_hz());
++			uint32_t hz = spectrum_skip();
++			if (hz) {
++				sbuf_t b;
++				sb_init(&b, skip_msg, sizeof skip_msg);
++				sb_str(&b, "SKIP ");
++				sb_mhz(&b, hz, 5);
++				sb_str(&b, " 30s");
++				ui_toast(skip_msg);
++			} else {
++				ui_toast("Skip");
++			}
+ 		}
+ 		return true;
+ 	case ACT_USER_2:	// long SK2: use the live band, not the last display refresh
+ 		if (ev->gesture == GESTURE_LONG) {
+-			ui_toast(spectrum_ban_current(marker_hz()) ? "Blacklisted" : "Blacklist full");
++			spectrum_skip_target(marker_hz());
++			uint32_t hz = spectrum_ban_current(marker_hz());
++			if (hz) {
++				sbuf_t b;
++				sb_init(&b, skip_msg, sizeof skip_msg);
++				sb_str(&b, "BAN ");
++				sb_mhz(&b, hz, 5);
++				sb_str(&b, " B:");
++				sb_u32(&b, spectrum_blacklist_count(), 1);
++				ui_toast(skip_msg);
++			} else {
++				ui_toast("Blacklist full");
++			}
+ 			ui_dirty();
+ 		}
+ 		return true;
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index 9c5c2ab..78b4a3b 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -256,7 +256,7 @@ codes in either polarity. Two half-second edge counts and a phase check confirm
+ 23-bit words with at least two sampling phases confirm DCS. The PCM path remains independent. Conflicting
+ confirmed results are suppressed. Muting, giving up the receiver, or changing targets ends capture.
+ The first logic sample after starting or draining a loss sets the cycle reference; only consecutive ticks
+-are timed. A gap or full queue discards the partial window. The scale row reports transitions within the
++are timed. A gap or full queue discards the partial window. On builds without `SPEC_RX_SCAN`, the scale row reports transitions within the
+ last 500 samples, PCM activity (absolute AC at least 16 after warm-up, cleared by 32 quiet samples), and
+ a saturating count of logic losses and PCM present-to-missing transitions. Repeated timeouts on a missing
+ stream do not count. Each audible capture starts fresh. These measurements do not qualify a tone.
+@@ -279,19 +279,29 @@ graph from -130 to -40 dBm, a waterfall of the last sweeps under it, a marker an
+ | A point | Retune, wait the settle time (3 to 20 ms), read the RSSI. A level is kept per point as dBm + 160 (0: no reading) |
+ | Listen | On by default. Adjacent points at or above the threshold form one band. A quiet point, an untunable point or the window edge ends it. Play the strongest point in FM (first on ties). Poll RSSI every 25 ms. Mute on the first reading strictly below the threshold minus 3 dB, but stay tuned. Reopen only at or above the threshold. Resume beyond the band 1.5 s after the last audible sample, or immediately on Skip or ban. Manual SK1 bypasses this gate. |
+ | Marker | Each knob detent moves the cursor one grid point. Within a contiguous signal the white line, frequency and level resolve to its strongest measured point, even with Listen off. Quiet or unread points keep their own frequency. A window change discards the previous readings. Held SK1 follows the resolved marker as the knob turns. OK, PTT and long 6 use the playing frequency when listening, otherwise the resolved marker. |
+-| Skip and bans | Short SK2 suppresses the playing band across repeated sweeps, even past the hold time, until a sweep observes it quiet. Long SK2 bans the whole playing band or, while sweeping, the marker. Up to 16 bans are stored in Hz. A band within 12,500 Hz of either edge or overlapping a ban remains visible but never opens audio, independent of step or grid alignment. Long 0 clears all bans. |
++| Skip and bans | Short SK2 suppresses the target band for at least 30 seconds across repeated sweeps, even past the hold time, and until a completed sweep observes it quiet. Long SK2 bans the whole target band, or the marker while sweeping. Both snapshot the live target on the key event. Up to 32 bans are stored in Hz; overlapping bans merge. A band within 12,500 Hz of either edge or overlapping a ban remains visible but never opens audio, independent of step or grid alignment. Long 0 clears all bans and skips. |
+ | Leaving | The sweep closes the speaker and the core takes the receiver back on the channel or VFO it was on |
+-| Keys | Knob: move the marker. At either end, scroll one step per detent with the marker pinned there. Up / Down: move up / down by one eighth of the point count (long: half), rounded to at least one step. 1 / 7: step. 2 / 8: points. Both keep the exact start and select the nearest available marker frequency. 3 / 9: band presets. 4: settle time. 5: start, then optional end in MHz (`*` for decimal, OK or `#` to accept, empty OK or Back to skip the end). 6: 12.5 / 25 kHz filter. 0: listen. `*` / `#`: threshold. OK or PTT: the marker's frequency to the VFO; long OK: the marker to the peak. SK1 held: hear the marker's frequency, the knob moving it (`spectrum_hear`: the sweep waits, the speaker opens; let go and it goes on from the same point). SK2: skip the band until quiet; long SK2: ban the playing band, else the marker; long 0: clear bans. Long 6: identify the playing frequency or marker with Frequency Scan (`CONFIG_MONITOR_SCAN` only) |
++| Keys | Knob: move the marker. At either end, scroll one step per detent with the marker pinned there. Up / Down: move up / down by one eighth of the point count (long: half), rounded to at least one step. 1 / 7: step. 2 / 8: points. Both keep the exact start and select the nearest available marker frequency. 3 / 9: band presets. 4: settle time. 5: start, then optional end in MHz (`*` for decimal, OK or `#` to accept, empty OK or Back to skip the end). 6: 12.5 / 25 kHz filter. 0: listen. `*` / `#`: threshold. OK or PTT: the marker's frequency to the VFO; long OK: the marker to the peak. SK1 held: hear the marker's frequency, the knob moving it (`spectrum_hear`: the sweep waits, the speaker opens; let go and it goes on from the same point). SK2: skip the band for 30 s and until quiet; long SK2: ban the playing band, else the marker; long 0: clear bans and skips. Long 6: identify the playing frequency or marker with Frequency Scan (`CONFIG_MONITOR_SCAN` only) |
+ | Recent identifications | Back remembers a held digital result only for the requested frequency. Cyan ticks mark exact sampled frequencies in the current window. The displayed frequency shows its mode and, when known, DMR CC, P25 NAC (hex) or NXDN RAN. These are historical results, not live decoding. A new probe removes the old result at that frequency, even if canceled. The ninth result evicts the oldest. Leaving Spectrum and entering again clears the history. |
+ | Identify | One queued request returns the receiver and starts a fresh RX-only list of one. A full queue leaves the sweep running and shows Busy. After settling, “Checking the signal” runs one pass even below the usual −105 dBm list gate. Each supported DMR profile and P25 gets 2 s plus settle time; other available profiles keep their normal windows. FM and unidentified RF still require −105 dBm. A result holds; a quiet timeout pauses. Continue retries. Back queues Stop before the sweep retries acquisition. A failed restore keeps RX locked and returns to Frequency Scan |
+ 
+ The last frequency is `start + (points - 1) * step`. Start is not snapped to a grid: 433.025 MHz stays
+-433.025 MHz when changing from 25 to 50 kHz. An end selects enough points to reach it, increasing the step
+-only as needed to fit `SPEC_POINTS_MAX` (433 to 436 MHz at 12.5 kHz becomes 121 points at 25 kHz).
++433.025 MHz when changing from 25 to 50 kHz. An end selects enough points to reach it, preferring the finest
++exact step that fits `SPEC_POINTS_MAX` (240). The 433.075 to 435.600 MHz preset therefore uses 203 points at
++12.5 kHz; 433 to 436 MHz at 12.5 kHz still becomes 121 points at 25 kHz. Windows with more than 160 points
++share display columns: the graph and waterfall show the strongest point in each column and the marker resolves
++the underlying grid point.
+ The sweep stays within one continuous active RX range. Overlapping or adjacent board entries count as one,
+ regardless of order. `<` and `>` mark its limits in the header. Turn outward again at a limit to jump across
+ a gap to the nearest edge of the next range in that direction. A toast confirms the jump; there is no wrap.
+ 
++With `SPEC_RX_SCAN`, an extra row under the scale replaces the GPIO/PCM diagnostic row and shows sub-audio
++search state. During automatic listening, if a carrier stays audible for 5 s, the radio starts the same
++hardware search without stopping audio, changing tuning or extending the quiet hold. The row shows wait time,
++scan/check candidate, DCS progress, the confirmed tone/code, `None` after a complete pass, or the last confirmed
++result until the next automatic catch. The automatic search never pins the frequency or suppresses the normal
++sweep; a new catch clears the last result. Long 7 promotes a running automatic search to the manual panel.
++
+ A board provides it with `hal_radio_t.sweep_tune` ([which radios](../feature-matrix.md)). Its host test is `tests/host/spectrumTest.c`.
+ 
+ ## 3. FM transmit extras
+@@ -1004,11 +1014,13 @@ state; VOX only in silence (the `mic_level` hook is unverified); whether PCM bee
+ 
+ During automatic FM playback, long 7 suspends waveform observation and holds the receiver without changing the audio gate. The radio task polls every 25 ms. It uses the AT1846S match flags (0x1C) and never trusts the 0x4D readback: the chip can return unrelated values while the written word still reaches the detector.
+ 
+-The board locks transmission before reading the seven full CSS words twice. It clears 0x4A/0x4B/0x4C, clears the TX selection in 0x4E and sets the CTCSS2 detector mode (0x3A[4:0] = 0x0008). CTCSS candidates are written directly to 0x4D with the driver's 0x5B threshold for that candidate. On the MD-UV380 family the search is compiled for both the 5 W and 10 W variants when GPS is off; both use the same AT1846S I2C detector and safety guard. After a 300 ms settle a match (0x1C bit 8) must be seen twice 100 ms apart. Pass 1 tests the 50 standard CTCSS tones. If none matches, the search finds the lower and upper edges of the match window with 0.1 Hz candidate steps inside a 30 Hz margin, takes the center, snaps to the nearest standard CTCSS tone and verifies it.
++The board locks transmission before reading the seven full CSS words twice. It clears 0x4A/0x4B/0x4C, clears the TX selection in 0x4E and sets the CTCSS2 detector mode (0x3A[4:0] = 0x0008). CTCSS candidates are written directly to 0x4D with the driver's 0x5B threshold for that candidate. On the MD-UV380 family the search is compiled for both the 5 W and 10 W variants when GPS is off; both use the same AT1846S I2C detector and safety guard. After a 300 ms settle a match (0x1C bit 8) must be seen twice 100 ms apart. Pass 1 tests the 50 standard CTCSS tones. On the first match it checks the neighbouring tones, finds the lower and upper edges of the match window with 0.1 Hz candidate steps inside a 30 Hz margin, takes the center, snaps to the nearest standard CTCSS tone and verifies it. A failed verification resumes the scan after that local group; the unverified nearest tone is never reported. A cached confirmed result for the same frequency is tried first and verified again.
++
++If CTCSS finds no tone, the search scans the 104 standard DCS codes in normal and inverted polarity (208 candidates). Each candidate writes 0x4A = 13440 (134.4 Hz bit rate), 0x4D = 0, the bit-reversed 23-bit Golay word to 0x4B/0x4C, the polarity and 23-bit mode to 0x4E bits 8:6, and selects the normal or inverted DCS detector (0x3A[4:0] = 0x0002 or 0x0004). After a 350 ms settle the corresponding flag (0x1C bit 7 normal, bit 6 inverted) must be seen twice 100 ms apart. On a match the same code is installed again and verified once more before it is reported; a mismatch continues with the next code. No tone is applied or saved.
+ 
+-If CTCSS finds no tone, the search scans the 104 standard DCS codes in normal and inverted polarity (208 candidates). Each candidate writes 0x4A = 13440 (134.4 Hz bit rate), 0x4D = 0, the bit-reversed 23-bit Golay word to 0x4B/0x4C, the polarity and 23-bit mode to 0x4E bits 8:6, and selects the normal or inverted DCS detector (0x3A[4:0] = 0x0002 or 0x0004). After a 350 ms settle the corresponding flag (0x1C bit 7 normal, bit 6 inverted) must be seen twice 100 ms apart. The first confirmed match is reported. No tone is applied or saved.
++The manual panel shows the frequency, current step or DCS candidate, and progress. If the carrier drops, the detector settings are restored and the panel stays in `Waiting signal...` with the saved position; the next carrier restarts the unfinished local check from the saved position. A confirmed result stays until Back even after the carrier drops. A complete manual pass with no tone repeats from the start. While the manual panel is active, only PTT, OK capture and Back are accepted. The automatic search uses the same detector and panel state, starts after 5 s of continuous audible FM, and never pins the frequency or delays the sweep.
+ 
+-The board force-writes and reads back every original word before releasing the lock. Unverified restoration inhibits transmission until reset. Back cancels a running search or dismisses a finished one without leaving Spectrum; OK and PTT still capture the frequency; loss of audible FM cancels the search.
++The board force-writes and reads back every original word before releasing the lock. Unverified restoration inhibits transmission until reset. Back cancels a running search or dismisses a finished one without leaving Spectrum; OK and PTT still capture the frequency.
+ 
+ The Spectrum error row reports `ERR SAVE`, `ERR PREP`, `ERR WRITE`, `ERR READ`, or `ERR RESTORE`. The first failed transfer or comparison in that operation supplies the hexadecimal address; `LOCK` or `PAGE` is a guard rejection. The fault suffix is `WR` (write failed), `RD` (read failed), or `DF` (readback differs from the expected word). For `DF`, the scale row shows `EXP` and `ACT` in hexadecimal. A failed restore supersedes the original error.
+ 
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+index 0eb8ec2..f787063 100644
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -94,22 +94,28 @@ allowed in three). A short impulse that disappears after retuning is skipped wit
+ threshold can still open. Weaker cyan peaks up to 16 dB below SQ are checked once per pass and still need
+ low FM noise on the sweep and recheck. Raising SQ raises that lower limit too. Choose a step and start
+ frequency that put the wanted channel on the grid. Yellow means the reading reached SQ. Use SK2 to skip
+-a signal until quiet; a long press bans it.
++a signal for at least 30 seconds and until it is quiet; a long press bans it. The toast shows the frequency
++and, for a ban, the number of saved bans (up to 32). Long 0 clears bans and skips.
+ 
+-The fast survey starts at 3 ms. Press **4** to change speed or **6** for 12.5 or 25 kHz. Listen opens
+-on the first eligible peak, including short bursts. Press SK2 to skip or hold it to ban. The marker stays
+-on the catch until moved or replaced. **OK** captures the selection, long **6** starts digital identification,
+-and SK1 temporarily monitors the marker.
++The fast survey starts at 3 ms. Press **4** to change speed or **6** for 12.5 or 25 kHz. Press **2** / **8** to
++choose up to 240 points; the **433.075-435.600** preset uses 203 points at 12.5 kHz. Listen opens on the first
++eligible peak, including short bursts. Press SK2 to skip or hold it to ban. The marker stays on the catch until
++moved or replaced. **OK** captures the selection, long **6** starts digital identification, and SK1 temporarily
++monitors the marker.
+ 
+ The optional passive observer shows a steady FM subtone such as `77.0 Hz` or `D023N/D047I` during
+ automatic listening. The two names describe the same waveform. A missing label does not rule out a tone.
+ This is analog squelch signaling, not a DMR decoder, and never controls the speaker.
+ 
+-While automatic FM is audible, photograph the frequency, tone and scale row together after at least a second.
+-In `GPIO:77 PCM:+ ERR:0`, GPIO counts transitions in the last complete half second, not decoded Hz.
+-`-` means no samples yet, `.` means collecting, and `L` or `H` means steady low or high.
+-PCM shows `-` for missing audio samples, `0` for quiet or warming up, and `+` for activity.
+-ERR counts input interruptions in this catch (255 or more displays as 255). The scale returns when listening ends.
++On the experimental sub-audio build, an extra row under the scale shows sub-audio search status instead of the
++GPIO/PCM diagnostic row: `CSS: --`, `CSS: Wait 3/5s`, `CSS: Scan 12/50 100.0`, `CSS: Check 100.0`, `CSS: DCS
++12/208 D023N`, a confirmed tone/code, `CSS: None` after a complete pass, or `Last <frequency> <tone>` after the
++signal has gone. If a signal stays audible for 5 seconds, the search starts automatically without interrupting
++audio or holding the frequency. It never filters audio and does not delay the sweep. On other builds, the
++diagnostic row shows `GPIO:77 PCM:+ ERR:0`: GPIO counts transitions in the last complete half second, not
++decoded Hz; `-` means no samples yet, `.` means collecting, and `L` or `H` means steady low or high. PCM shows
++`-` for missing audio samples, `0` for quiet or warming up, and `+` for activity. ERR counts input interruptions
++in this catch (255 or more displays as 255). The scale returns when listening ends.
+ 
+ In **Tools > Spectrum**, with **Listen** on, the speaker mutes as soon as the signal drops more than 3 dB
+ below the threshold (near-SQ catches use the SQ minus 3 dB floor). The radio stays on the frequency after
+@@ -305,9 +311,11 @@ marked with an arrow.
+ 
+ ### Manual CTCSS/DCS search
+ 
+-In the experimental build (5 W and 10 W without GPS), hold **7** while Spectrum automatically plays FM. Keep the signal present. The search first scans the 50 standard CTCSS tones (**Scan**, then **Refine low/high** and **Verify**), which takes about 15–25 seconds. If no CTCSS tone is found it scans 104 DCS codes in both polarities (**DCS 12/208 D023N**); a DCS scan can take up to about a minute and a half. The result is **Found 77.0 Hz** (with the measured center), **Found D023N**, or **No sub-audio tone**. The search does not save or apply a tone.
++In the experimental build (5 W and 10 W without GPS), hold **7** while Spectrum automatically plays FM. The search first scans the 50 standard CTCSS tones; on the first match it checks the neighbouring tones, refines the center and verifies the tone instead of scanning all 50. If no CTCSS tone is found it scans 104 DCS codes in both polarities (**DCS 12/208 D023N**) and rechecks a matching code before reporting it. A confirmed result stays on screen until **Back**, even if the carrier disappears. While the search is running, only PTT, OK capture and Back are accepted.
+ 
+-**Back** cancels a running search or closes the result panel without leaving Spectrum. OK and PTT still capture the frequency; release PTT before pressing it again. If the signal disappears, the search stops and restores the settings. If you see **ERR**, note the entire line, leave Spectrum, and power cycle the radio before further use.
++If the carrier drops, the search keeps its panel and shows **Waiting signal...** with the saved progress. When a carrier returns it continues from the saved position; a partial local check is repeated, so results from two different correspondents are never combined. A complete pass with no tone starts again. The panel shows the frequency and current step or DCS candidate. The search does not save or apply a tone.
++
++**Back** cancels a running search or closes the result panel without leaving Spectrum. OK and PTT still capture the frequency; release PTT before pressing it again. If you see **ERR**, note the entire line, leave Spectrum, and power cycle the radio before further use.
+ 
+ **SAVE** means the initial settings could not be saved or checked, **PREP** the detector setup could not be applied or verified, **WRITE** a candidate could not be written, **READ** the detector flags could not be read, and **RESTORE** the original settings could not be restored and verified. **RESTORE** takes priority. The next field is a hexadecimal register address, **LOCK** (bus or state guard), or **PAGE** (wrong register page). **WR** means a write failed, **RD** a read failed, and **DF** the radio returned a different value than expected; for **DF** the scale row shows the expected word (**EXP**) and the actual word (**ACT**).
+ 
+diff --git a/tests/host/confirmTest.c b/tests/host/confirmTest.c
+index ca7e4d0..3f686f2 100644
+--- a/tests/host/confirmTest.c
++++ b/tests/host/confirmTest.c
+@@ -11,8 +11,9 @@ static uint32_t clock_us, current, captured, identified, retuned;
+ static int samples, opens, paints;
+ static bool audible, invalid, fail;
+ static radio_bw_t filter;
+-static int16_t signal[160];
+-static uint8_t noise[160];
++static int16_t signal[SPEC_POINTS_MAX];
++static uint8_t noise[SPEC_POINTS_MAX];
++static uint32_t test_start = 145000000;
+ static color_t bar[160];
+ static int line_height;
+ uint32_t hal_micros(void) { return clock_us; }
+@@ -40,7 +41,16 @@ void gfx_fill(int x, int y, int w, int h, color_t c) { if (w == 1) bar[x] = c; }
+ int gfx_text_width(const font_t *f, const char *s) { return (int)strlen(s) * 6; }
+ #if CONFIG_SPEC_OBSERVE
+ static char info[40];
++#if SPEC_RX_SCAN
++static char css_row[40];
++#endif
+ int gfx_text(const font_t *f, int x, int y, const char *s, color_t c) {
++#if SPEC_RX_SCAN
++	if (y == Y_CSS) {
++		assert(x >= 0 && x + gfx_text_width(f, s) <= W);
++		snprintf(css_row, sizeof css_row, "%s", s);
++	}
++#endif
+ 	if (y == Y_INFO)
+ 		snprintf(info, sizeof info, "%s", s);
+ 	if (y == Y_SCALE) {
+@@ -84,7 +94,7 @@ static uint32_t at(uint32_t elapsed)
+ 	clock_us = retuned + elapsed;
+ 	return spectrum_run(clock_us / 1000);
+ }
+-static void quiet(void) { for (int i = 0; i < 160; i++) signal[i] = -120; }
++static void quiet(void) { for (int i = 0; i < SPEC_POINTS_MAX; i++) signal[i] = -120; }
+ static uint32_t prepare_peak(bool narrow)
+ {
+ 	spectrum_leave();
+@@ -94,7 +104,7 @@ static uint32_t prepare_peak(bool narrow)
+ 	invalid = false;
+ 	settle_i = 0;
+ 	inited = true;
+-	window = (spec_window_t){ .count = 16, .start = 145000000, .step = 4 };
++	window = (spec_window_t){ .count = 16, .start = test_start, .step = 4 };
+ 	wide = listen = true;
+ 	spectrum_enter();
+ 	if (narrow) key(ACT_DIGIT_6, GESTURE_PRESS);
+@@ -235,6 +245,12 @@ static void weak_test(bool narrow)
+ 	noise[i] = 90;
+ 	assert(pass() == 3);
+ 	noise[i] = 51;
++	assert(pass() == 3);
++	retuned += 30000000;
++	assert(pass() == 3 && pass() == 3);
++	noise[i] = 90;
++	assert(pass() == 3);
++	noise[i] = 51;
+ 	assert(pass() == 25);
+ 	key(ACT_USER_2, GESTURE_LONG);
+ 	assert(at(25000) == 3 && pass() == 3 && !audible);
+@@ -265,7 +281,7 @@ static void fresh_window(void)
+ 	wide = listen = true;
+ 	settle_i = 0;
+ 	inited = true;
+-	window = (spec_window_t){ .count = 16, .start = 145000000, .step = 4 };
++	window = (spec_window_t){ .count = 16, .start = test_start, .step = 4 };
+ 	spectrum_enter();
+ 	spectrum_noise_limits(52, 55);
+ 	spectrum_begin(0);
+diff --git a/tests/host/probeTest.c b/tests/host/probeTest.c
+index 5225bf3..c40dd82 100644
+--- a/tests/host/probeTest.c
++++ b/tests/host/probeTest.c
+@@ -21,6 +21,8 @@ static bool rx_dcs_inv, current_is_dcs;
+ static uint8_t expect_type;
+ static uint16_t expect_value;
+ static bool wave_on;
++static uint64_t seen_tones;
++#define CTC_MASK ((1ull << TONES_CTCSS_COUNT) - 1u)
+ enum { OK = 0, SNAPSHOT_READ, SNAPSHOT_DIFF, LOCKED, PAGE, PREP_WRITE_4E, PREP_DIFF_4E,
+ 	WRITE_4D, WRITE_5B, READ_FLAGS, DCS_WRITE_4B, LOST_4E, CORRUPT_4E, READ_3A };
+ static bool restore_error(unsigned f) { return f == LOST_4E || f == CORRUPT_4E || f == READ_3A; }
+@@ -56,8 +58,11 @@ static bool put(void *ctx, uint8_t reg, uint16_t v)
+ 	} else if (phase == 2 && write_kind == 1) {
+ 		if (!write_half) {
+ 			assert(reg == 0x4D);
+-			if (ctc_writes < TONES_CTCSS_COUNT)
++			if (!rx_word && !rx_dcs_code && ctc_writes < TONES_CTCSS_COUNT)
+ 				assert(v == tones_ctcss[ctc_writes] * 10u);
++			for (unsigned t = 0; t < TONES_CTCSS_COUNT; t++)
++				if (v == (uint16_t)(tones_ctcss[t] * 10u))
++					seen_tones |= 1ull << t;
+ 			candidate_word = v;
+ 			ctc_writes++;
+ 			write_half = 1;
+@@ -164,6 +169,7 @@ static bool probe_adapter(const subtone_t *tone, int *match, bool restore, rx_di
+ 	assert(tone == NULL && match == NULL);
+ 	phase = restore ? 4 : 0;
+ 	if (phase == 0) {
++		prep_writes = 0;
+ 		dump("before");
+ 		save_reads = 0;
+ 		restoring_reads = 0;
+@@ -212,7 +218,7 @@ static bool diag_adapter(uint8_t op, uint16_t word, rx_diag_t *diag)
+ 	}
+ 	return ok;
+ }
+-enum { DONE, BACK, PTT, OK_KEY, DROP, BACK_DCS };
++enum { DONE, BACK, PTT, OK_KEY, DROP, BACK_DCS, AUTO, PROMOTE, CACHED, RETRY, LOOP, AUTO_DROP, REJECT };
+ static void tick(void)
+ {
+ 	clock_us += 25000;
+@@ -228,17 +234,41 @@ static void scenario(const char *name, int path, unsigned fault)
+ 	bad = fault;
+ 	prep_writes = ctc_writes = dcs_writes = write_half = dcs_half = write_kind = 0;
+ 	save_reads = restoring_reads = 0;
++	seen_tones = 0;
+ 	at1846s_attach(&dev, &bus);
+ 	dev.page = 0;
+ 	for (unsigned i = 0; i < PROBE_N; i++)
+ 		words[probe_regs[i]] = baseline[i];
+ 	assert(!spectrum_consume_ptt(false));
++	if (path != CACHED && path != RETRY)
++		test_start += 25000;
+ 	uint32_t hz = prepare_peak(false);
+ 	assert(wave_on);
+-	key(ACT_DIGIT_7, GESTURE_LONG);
++	if (path == AUTO || path == PROMOTE || path == AUTO_DROP || path == REJECT) {
++		for (unsigned i = 0; i < 199; i++) tick();
++		assert(ss.result == PROBE_IDLE && ss.wait_s == 4 && wave_on && !ss.manual);
++		assert(strstr(css_row, "4/5") && !strstr(scale_row, "GPIO"));
++		tick();
++		assert(ss.result == PROBE_RUN && !ss.manual && !wave_on && audible);
++	} else {
++		key(ACT_DIGIT_7, GESTURE_LONG);
++	}
+ 	unsigned seen = 0;
+ 	for (unsigned i = 0; i < 8000 && ss.result != PROBE_DONE && ss.result != PROBE_ERROR; i++) {
+ 		tick();
++		if (path == REJECT && ss.phase == 4 && rx_word) {
++			rx_word = 0;
++			rx_dcs_code = 0023;
++		}
++		if (path == LOOP && dcs_writes == 208 && ss.phase == 0) {
++			assert(ss.manual && ss.result == PROBE_RUN && !ss.has_tone);
++			key(ACT_BACK, GESTURE_PRESS);
++			tick();
++			assert(!ss.manual && !probe_locked && held);
++			spectrum_leave();
++			spectrum_end();
++			return;
++		}
+ 		bool act = path == BACK_DCS ? (ss.result == PROBE_RUN && ss.phase == 5 && ss.index >= 2) :
+ 			(ss.result == PROBE_RUN && ss.index >= 3);
+ 		if (act && !seen++) {
+@@ -253,14 +283,29 @@ static void scenario(const char *name, int path, unsigned fault)
+ 				assert(!spectrum_consume_ptt(false));
+ 				assert(!spectrum_consume_ptt(true));
+ 				return;
+-			} else if (path == DROP) {
++			} else if (path == PROMOTE) {
++				unsigned index = ss.index;
++				key(ACT_DIGIT_7, GESTURE_LONG);
++				tick();
++				assert(ss.manual && ss.index == index && !restoring_reads);
++			} else if (path == DROP || path == AUTO_DROP) {
+ 				quiet();
+ 				tick();
+-				assert(ss.result == PROBE_IDLE && restoring_reads == PROBE_N);
++				assert(!audible && restoring_reads == PROBE_N && !probe_locked);
+ 				assert(words[0x4D] == baseline[3] && held);
+-				spectrum_leave();
+-				spectrum_end();
+-				return;
++				if (path == AUTO_DROP) {
++					for (int j = 0; j < 70; j++) tick();
++					assert(!ss.listen_hz && !ss.manual && ss.result == PROBE_IDLE);
++					spectrum_leave();
++					spectrum_end();
++					return;
++				}
++				unsigned index = ss.index;
++				for (int j = 0; j < 240; j++) tick();
++				assert(index && ss.manual && ss.result == PROBE_WAIT && ss.listen_hz == hz);
++				signal[3] = -70;
++				tick();
++				assert(ss.result == PROBE_RUN && ss.index == index && audible);
+ 			}
+ 		}
+ 		if ((path == BACK || path == BACK_DCS) && seen && ss.result == PROBE_IDLE)
+@@ -280,9 +325,17 @@ static void scenario(const char *name, int path, unsigned fault)
+ 			assert(ss.has_tone && ss.found_type == expect_type && ss.found == expect_value);
+ 			if (expect_type == TONE_CTCSS) {
+ 				assert(ss.matches > 0 && ss.center == expect_value);
+-				assert(dcs_writes == 0);
++				assert(path == RETRY || dcs_writes == 0);
++				if (path == CACHED)
++					assert(ctc_writes == 1);
++				else
++					assert(seen_tones != CTC_MASK);	// the first local match ends the 50 tone scan early
+ 			} else {
+-				assert(ctc_writes == TONES_CTCSS_COUNT && ss.center == 0);
++				if (path == CACHED)
++					assert(dcs_writes == 1 && ctc_writes == 0);
++				else
++					assert(seen_tones == CTC_MASK && ss.center == 0);
++				assert(dcs_writes < 2u * TONES_DCS_COUNT);	// no full DCS pass after a confirmed code
+ 			}
+ 		} else {
+ 			assert(!ss.has_tone && ss.found_type == TONE_NONE && ss.found == 0);
+@@ -291,9 +344,11 @@ static void scenario(const char *name, int path, unsigned fault)
+ 		assert(words[0x4D] == baseline[3]);
+ 		for (unsigned i = 0; i < PROBE_N; i++)
+ 			assert(dev.cache[0][probe_regs[i]] == baseline[i]);
+-		key(ACT_BACK, GESTURE_PRESS);
+-		ui_spectrum_tick();
+-		assert(ss.result == PROBE_IDLE && held && wave_on);
++		if (ss.manual) {
++			key(ACT_BACK, GESTURE_PRESS);
++			ui_spectrum_tick();
++			assert(ss.result == PROBE_IDLE && held && wave_on);
++		}
+ 		spectrum_leave();
+ 		spectrum_end();
+ 		assert(!spectrum_consume_ptt(false));
+@@ -357,6 +412,7 @@ int main(void)
+ 	// CTCSS cases
+ 	rx_word = 7700; tol_word = 450; rx_dcs_code = 0; expect_type = TONE_CTCSS; expect_value = 770;
+ 	scenario("CTCSS 77.0", DONE, OK);
++	scenario("CTCSS 77.0 cached", CACHED, OK);
+ 	rx_word = 7440; expect_type = TONE_CTCSS; expect_value = 744;
+ 	scenario("CTCSS 74.4 with neighbor", DONE, OK);
+ 	rx_word = 12300; expect_type = TONE_CTCSS; expect_value = 1230;
+@@ -368,6 +424,11 @@ int main(void)
+ 	scenario("PTT exit", PTT, OK);
+ 	scenario("OK exit", OK_KEY, OK);
+ 	scenario("Signal drop", DROP, OK);
++	rx_word = 7700; tol_word = 450; rx_dcs_code = 0; expect_type = TONE_DCS; expect_value = 0023;
++	scenario("CTCSS verify rejected", REJECT, OK);
++	scenario("DCS 0023 cached", CACHED, OK);
++	rx_word = 7700; rx_dcs_code = 0; expect_type = TONE_CTCSS; expect_value = 770;
++	scenario("DCS hint mismatch retries", RETRY, OK);
+ 	// DCS cases (no CTCSS)
+ 	rx_word = 0; tol_word = 450; rx_dcs_code = 0023; rx_dcs_inv = false;
+ 	expect_type = TONE_DCS; expect_value = 0023;
+@@ -380,9 +441,14 @@ int main(void)
+ 	scenario("DCS Back cancels", BACK_DCS, OK);
+ 	// no tone
+ 	rx_dcs_code = 0; rx_dcs_inv = false; expect_type = TONE_NONE; expect_value = 0;
+-	scenario("No sub-audio tone", DONE, OK);
++	scenario("No sub-audio tone", LOOP, OK);
+ 	// faults (CTCSS path unless noted)
+ 	rx_word = 7700; rx_dcs_code = 0; expect_type = TONE_CTCSS; expect_value = 770;
++	scenario("Auto search after 5 s", AUTO, OK);
++	scenario("Auto search promoted", PROMOTE, OK);
++	rx_word = 0; rx_dcs_code = 0; expect_type = TONE_NONE; expect_value = 0;
++	scenario("Auto search signal drop", AUTO_DROP, OK);
++	rx_word = 7700; rx_dcs_code = 0; expect_type = TONE_CTCSS; expect_value = 770;
+ 	scenario("Snapshot read failure", DONE, SNAPSHOT_READ);
+ 	scenario("Snapshot mismatch", DONE, SNAPSHOT_DIFF);
+ 	scenario("Guard lock", DONE, LOCKED);
+diff --git a/tests/host/spectrumTest.c b/tests/host/spectrumTest.c
+index b732bf2..ed8c331 100644
+--- a/tests/host/spectrumTest.c
++++ b/tests/host/spectrumTest.c
+@@ -191,7 +191,7 @@ static void test_points_clamped(void)
+ 	fresh(&c);
+ 	run_sweeps(1);
+ 	spectrum_get(&s, l, SPEC_POINTS_MAX);
+-	CHECK(l[SPEC_POINTS_MAX - 1] != SPEC_LVL_NONE);	// clamped to the panel's width
++	CHECK(SPEC_POINTS_MAX == 240 && l[SPEC_POINTS_MAX - 1] != SPEC_LVL_NONE);
+ }
+ 
+ static void test_listen_stop_and_hold(void)
+@@ -289,7 +289,7 @@ static void test_skip(void)
+ 	run_steps(8);
+ 	spectrum_get(&s, l, 0);
+ 	CHECK(s.listen_hz == PEAK_HZ);
+-	spectrum_skip();
++	CHECK(spectrum_skip() == PEAK_HZ);
+ 	run_steps(1);
+ 	spectrum_get(&s, l, 0);
+ 	CHECK(s.listen_hz == 0);		// left at once, the signal still there
+@@ -562,6 +562,34 @@ static void test_window(void)
+ 	CHECK(spec_turn(&w, false, 4, test_band) && spec_end(w) == b.hi && w.cursor == 79);
+ }
+ 
++static void test_dense_window(void)
++{
++	for (uint8_t step = 0; step < SPEC_STEP_COUNT; step++) {
++		spec_window_t w = { .start = 433075000, .count = 80, .step = step };
++		CHECK(spec_fit(&w, 435600000));
++		CHECK(spec_steps[w.step] == 12500 && w.count == 203 && spec_end(w) == 435600000);
++		CHECK(spec_id_index(w, 435600000) == 202 && spec_id_index(w, 435600001) == -1);
++	}
++	CHECK(SPEC_COLUMNS == 160);
++	uint8_t levels[SPEC_POINTS_MAX];
++	for (int n = 2; n <= SPEC_POINTS_MAX; n++) {
++		memset(levels, 0, sizeof levels);
++		int right = 0;
++		for (int i = 0; i < n; i++) {
++			int x = spec_column(i, n), end = spec_column_end(i, n);
++			CHECK(x >= 0 && x <= right && x < end && end <= SPEC_COLUMNS);
++			CHECK(n <= SPEC_COLUMNS ? x == right : x == i * SPEC_COLUMNS / n && end == x + 1);
++			// A lone narrow peak must survive, even on either side of a shared column.
++			levels[i] = 123;
++			for (int j = x; j < end; j++)
++				CHECK(spec_column_level(levels, j, n) == 123);
++			levels[i] = 20;
++			right = end;
++		}
++		CHECK(right == SPEC_COLUMNS);
++	}
++}
++
+ static void test_bands(void)
+ {
+ 	spec_cfg_t c = base_cfg();
+@@ -575,7 +603,7 @@ static void test_bands(void)
+ 	spectrum_get(&s, l, c.points);
+ 	CHECK(hw.audio && hw.tuned_hz == PEAK_HZ && s.pos == 4 && s.listen_dbm == -70);
+ 	CHECK(spec_lvl_dbm(l[2]) == -95 && spec_lvl_dbm(l[6]) == -95);
+-	CHECK(spectrum_ban_current(START_HZ));	// live band takes precedence over the marker
++	CHECK(spectrum_ban_current(START_HZ) == PEAK_HZ);	// live peak takes precedence over the marker
+ 	CHECK(spectrum_blacklist(s.listen_hz) && spectrum_blacklist_count() == 1);
+ 	run_steps(1);
+ 	CHECK(!hw.audio && hw.tuned_hz == hw.hi + STEP_HZ);
+@@ -591,7 +619,8 @@ static void test_bands(void)
+ 	spectrum_blacklist_clear();
+ 	run_steps(15);
+ 	CHECK(hw.audio && hw.tuned_hz == hw.lo);
+-	spectrum_skip();
++	CHECK(spectrum_skip() == hw.lo);
++	uint32_t skipped = now;
+ 	run_steps(1);
+ 	CHECK(!hw.audio && !spectrum_blacklist_count());
+ 	now += c.hold_ms + 1u;
+@@ -602,6 +631,14 @@ static void test_bands(void)
+ 	run_steps(25);
+ 	hw.hi = hw.lo;
+ 	run_steps(15);
++	CHECK(!hw.audio);	// a quiet pass alone cannot release a skip in the first 30 s
++	now = skipped + 30000u;
++	run_steps(25);
++	CHECK(!hw.audio);	// still busy when the timer expired
++	hw.hi = 0;
++	run_steps(25);
++	hw.hi = hw.lo;
++	run_steps(15);
+ 	CHECK(hw.audio && hw.tuned_hz == hw.lo);
+ 
+ 	c = base_cfg();
+@@ -672,6 +709,7 @@ int main(void)
+ 	test_marker();
+ 	test_bands();
+ 	test_window();
++	test_dense_window();
+ 	test_sweep_levels();
+ 	test_settle_time();
+ 	test_out_of_band();

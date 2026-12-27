@@ -1,0 +1,597 @@
+diff --git a/core/radio/spectrum.c b/core/radio/spectrum.c
+index 01dbc7a..b5a4ed1 100644
+--- a/core/radio/spectrum.c
++++ b/core/radio/spectrum.c
+@@ -68,13 +68,17 @@ static bool collecting;
+ #if CONFIG_SPEC_CONFIRM
+ #include "hal_time.h"
+ static struct {
+-	uint32_t stamp;
+ 	uint8_t candidates[(SPEC_POINTS_MAX + 7) / 8];
+-	uint8_t cursor, index;
++	uint8_t cursor;
+ 	unsigned open, hold;
+-	bool checking, listening;
+ } weak;
+ 
++static struct {
++	uint32_t stamp, opened_ms;
++	uint8_t index, reads, hits;
++	bool checking, need_noise, near;
++} gate;
++
+ void spectrum_noise_limits(unsigned open, unsigned hold)
+ {
+ 	weak.open = open;
+@@ -258,7 +262,9 @@ static void clear_band(void)
+ {
+ 	taskENTER_CRITICAL();
+ #if CONFIG_SPEC_CONFIRM
+-	weak.checking = weak.listening = false;
++	gate.checking = false;
++	gate.need_noise = false;
++	gate.near = false;
+ #endif
+ 	if (playing.lo) {
+ 		st.pos = last;	// resume beyond the whole run, even if the peak was at its start
+@@ -318,8 +324,10 @@ static bool open_peak(range_t band, uint16_t peak, int16_t peak_dbm, uint32_t no
+ 		st.listen_hz = point_hz(peak);
+ #if CONFIG_SPEC_CONFIRM
+ 		caught = st.listen_hz;
++		gate.opened_ms = now_ms;
+ #endif
+ 		loud_ms = now_ms;
++		auto_muted = false;
+ 	}
+ 	taskEXIT_CRITICAL();
+ 	if (play) {
+@@ -331,6 +339,47 @@ static bool open_peak(range_t band, uint16_t peak, int16_t peak_dbm, uint32_t no
+ 	return play;
+ }
+ 
++#if CONFIG_SPEC_CONFIRM
++static bool near_sq(const radio_status_t *s)
++{
++	return s->noise != 255 && s->rssi_dbm < 0 && s->rssi_dbm >= cfg.sq_dbm - SPEC_HYST_DB;
++}
++
++static bool start_check(range_t band, uint16_t peak, bool deferred)
++{
++	taskENTER_CRITICAL();
++	bool ok = seen_seq == pending_seq && !hear_req_hz && !skip_req && !blacklisted(band);
++	if (ok) {
++		playing = band;
++		if (deferred)
++			last = cfg.points - 1u;
++	}
++	taskEXIT_CRITICAL();
++	if (!ok)
++		return false;
++	if (!tune(peak)) {
++		clear_band();
++		return false;
++	}
++	gate.stamp = hal_micros();
++	gate.index = (uint8_t)peak;
++	gate.reads = gate.hits = 0;
++	gate.need_noise = deferred && spec_lvl_dbm(lvl[peak]) < cfg.sq_dbm - SPEC_HYST_DB;
++	gate.near = deferred && !gate.need_noise;
++	gate.checking = true;
++	return true;
++}
++
++static uint32_t quiet_hold(void)
++{
++	uint32_t span = loud_ms - gate.opened_ms;
++	uint32_t limit = span < 200 ? 75 : span < 500 ? 150 : span < 1000 ? 400 : cfg.hold_ms;
++	return limit < cfg.hold_ms ? limit : cfg.hold_ms;
++}
++#else
++static uint32_t quiet_hold(void) { return cfg.hold_ms; }
++#endif
++
+ static bool finish_band(uint32_t now_ms)
+ {
+ 	collecting = false;
+@@ -343,10 +392,12 @@ static bool finish_band(uint32_t now_ms)
+ 		}
+ 	}
+ 	uint16_t peak = first + spec_peak(lvl + first, last - first + 1u, 0, cfg.sq_dbm);
+-	int16_t peak_dbm = spec_lvl_dbm(lvl[peak]);
+-	if (suppress || !tune(peak))
+-		return false;
+-	return open_peak(band, peak, peak_dbm, now_ms);
++#if CONFIG_SPEC_CONFIRM
++	(void)now_ms;
++	return !suppress && start_check(band, peak, false);
++#else
++	return !suppress && tune(peak) && open_peak(band, peak, spec_lvl_dbm(lvl[peak]), now_ms);
++#endif
+ }
+ 
+ #if CONFIG_SPEC_CONFIRM
+@@ -360,32 +411,21 @@ static bool start_weak(void)
+ 			continue;
+ 		if ((i && lvl[i-1] > lvl[i]) || (i+1 < cfg.points && lvl[i+1] > lvl[i]))
+ 			continue;
+-		best = (int)i;
+-		break;
++		range_t point = { point_hz(i), point_hz(i) };
++		taskENTER_CRITICAL();
++		bool banned = blacklisted(point);
++		taskEXIT_CRITICAL();
++		if (!banned) {
++			best = (int)i;
++			break;
++		}
+ 	}
+ 	memset(weak.candidates, 0, sizeof weak.candidates);
+ 	if (best < 0)
+ 		return false;
+ 	weak.cursor = (uint8_t)(best + 1);
+ 	uint32_t hz = point_hz((uint16_t)best);
+-	range_t band = { hz, hz };
+-	taskENTER_CRITICAL();
+-	bool ok = seen_seq == pending_seq && !hear_req_hz && !blacklisted(band);
+-	if (ok) {
+-		playing = band;
+-		last = cfg.points - 1u;	// Resume at wrap, not in the middle of the completed survey.
+-	}
+-	taskEXIT_CRITICAL();
+-	if (!ok)
+-		return false;
+-	if (!tune((uint16_t)best)) {
+-		clear_band();
+-		return false;
+-	}
+-	weak.stamp = hal_micros();
+-	weak.index = (uint8_t)best;
+-	weak.checking = true;
+-	return true;
++	return start_check((range_t){ hz, hz }, (uint16_t)best, true);
+ }
+ #endif
+ 
+@@ -422,7 +462,7 @@ static uint32_t advance(uint32_t now_ms)
+ static void restart(void)
+ {
+ #if CONFIG_SPEC_CONFIRM
+-	if (weak.checking)
++	if (gate.checking)
+ 		clear_band();
+ 	memset(weak.candidates, 0, sizeof weak.candidates);
+ 	weak.cursor = 0;
+@@ -456,6 +496,11 @@ void spectrum_begin(uint32_t now_ms)
+ 	hear_req_hz = 0;
+ 	hearing_hz = 0;
+ 	seen_seq = pending_seq - 1u;
++#if CONFIG_SPEC_CONFIRM
++	gate.checking = false;
++	gate.need_noise = false;
++	gate.near = false;
++#endif
+ 	st.running = true;
+ 	speaker(false);
+ }
+@@ -465,7 +510,7 @@ void spectrum_end(void)
+ 	if (!st.running)
+ 		return;
+ #if CONFIG_SPEC_CONFIRM
+-	if (weak.checking)
++	if (gate.checking)
+ 		clear_band();
+ 	caught = 0;
+ #endif
+@@ -486,23 +531,42 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 	}
+ 	uint32_t want = hear_req_hz;
+ #if CONFIG_SPEC_CONFIRM
+-	if (weak.checking) {
++	if (gate.checking) {
+ 		if (want) {
+ 			clear_band();
+ 		} else {
+-			uint32_t elapsed = hal_micros() - weak.stamp;
++			bool stop;
++			taskENTER_CRITICAL();
++			stop = skip_req || blacklisted(playing);
++			taskEXIT_CRITICAL();
++			if (stop) {
++				clear_band();
++				return advance(now_ms);
++			}
++			uint32_t elapsed = hal_micros() - gate.stamp;
+ 			if (elapsed < 25000u)
+ 				return (25000u - elapsed + 999u) / 1000u;
+ 			radio_status_t sample;
+ 			board.radio->status(&sample);
+-			weak.checking = false;
+-			if (fm_heard(&sample, false) && open_peak(playing, weak.index, sample.rssi_dbm, now_ms)) {
+-				weak.listening = true;
+-				lvl[weak.index] = enc(sample.rssi_dbm);
+-				return SPEC_LISTEN_POLL_MS;
++			bool good = gate.need_noise ? fm_heard(&sample, false) : near_sq(&sample);
++			gate.reads++;
++			if (good)
++				gate.hits++;
++			if (gate.hits >= 2) {
++				gate.checking = false;
++				if (open_peak(playing, gate.index, sample.rssi_dbm, now_ms)) {
++					lvl[gate.index] = enc(sample.rssi_dbm);
++					return SPEC_LISTEN_POLL_MS;
++				}
++				clear_band();
++				return advance(now_ms);
+ 			}
+-			clear_band();
+-			return advance(now_ms);
++			if (gate.hits + (3 - gate.reads) < 2) {
++				clear_band();
++				return advance(now_ms);
++			}
++			gate.stamp = hal_micros();
++			return SPEC_LISTEN_POLL_MS;
+ 		}
+ 	}
+ #endif
+@@ -547,8 +611,10 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		// Hold the frequency, not the speaker. Once muted, only a new opening refreshes the hold.
+ 		bool audible = rs.rssi_dbm >= cfg.sq_dbm - (auto_muted ? 0 : SPEC_HYST_DB);
+ #if CONFIG_SPEC_CONFIRM
+-		if (weak.listening)
++		if (gate.need_noise)
+ 			audible = fm_heard(&rs, !auto_muted);
++		else if (gate.near)
++			audible = near_sq(&rs);
+ #endif
+ 		if (audible)
+ 			loud_ms = now_ms;
+@@ -566,7 +632,7 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		if (!audible && st.result == PROBE_DONE)
+ 			st.result = PROBE_IDLE;
+ #endif
+-		if (stop || (!audible && now_ms - loud_ms >= cfg.hold_ms)) {
++		if (stop || (!audible && now_ms - loud_ms >= quiet_hold())) {
+ 			listen_end();
+ 			return advance(now_ms);
+ 		}
+@@ -585,7 +651,8 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 	}
+ 	uint32_t hz = point_hz(pos);
+ #if CONFIG_SPEC_CONFIRM
+-	bool candidate = cfg.listen && rs.rssi_dbm < cfg.sq_dbm && fm_heard(&rs, false);
++	bool candidate = cfg.listen && rs.rssi_dbm < cfg.sq_dbm && rs.noise != 255 &&
++		(rs.rssi_dbm >= cfg.sq_dbm - SPEC_HYST_DB || fm_heard(&rs, false));
+ #endif
+ 	for (uint8_t i = 0; i < skip_n; i++) {
+ 		if (hz >= skipped[i].lo && hz <= skipped[i].hi) {
+diff --git a/core/radio/spectrum.h b/core/radio/spectrum.h
+index 55cc0a4..5810167 100644
+--- a/core/radio/spectrum.h
++++ b/core/radio/spectrum.h
+@@ -5,7 +5,8 @@
+ // With listen on (a hybrid squelch, as Karina's spectrum on the UV-K5 does) the sweep stops on a point whose signal
+ // passes the threshold and plays it in FM until it has been quiet for the hold time, then sweeps on. Frequencies the user
+ // blacklisted are swept but never stopped on.
+-// CONFIG_SPEC_CONFIRM keeps the fast survey and catch marker. FM opens immediately on eligible peaks.
++// CONFIG_SPEC_CONFIRM keeps the fast survey and catch marker. Eligible peaks need two fresh reads before FM
++// opens; near-SQ noisy peaks and weak FM peaks get a deferred check. Short signals use a shorter quiet hold.
+ // CONFIG_SPEC_OBSERVE labels the audible automatic FM copy only; no tone ever gates audio.
+ // The UI task sets the range and reads the levels; the radio task runs the sweep (spectrum_run) with the board in FM,
+ // tuning only the RF chip's frequency between points (hal_radio_t.sweep_tune).
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index a13dbbf..9c5c2ab 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -231,16 +231,25 @@ The TX tone and the stored channel stay as they were. The debug `channel` view r
+ ### 2.4 Spectrum (CONFIG_SPECTRUM)
+ 
+ With `CONFIG_SPEC_CONFIRM` the survey starts at 3 ms and the latest automatic catch pins the marker.
+-At wrap at most one below-SQ local maximum gets a second look, in rotating grid order. It must be within
+-16 dB of SQ and at least -120 dBm, with noise below the FM opening line on both survey and fresh reads.
+-The latter starts at least 25 ms after retune completion. The active squelch level selects the VFO noise
+-threshold (default level for open squelch), including the FM level-one margin. Only these catches use
+-the FM close line plus 3 dB RSSI floor hysteresis until muted; reopening requires the opening criteria.
++After retuning to an eligible run's strongest point, FM does not open immediately: two of at most three
++fresh reads, at least 25 ms apart, must be within 3 dB of SQ with a valid noise reading. One missed read
++is allowed; two misses cancel the check. This rejects short impulses before the speaker opens while
++keeping noisy digital signals near the threshold.
++
++At wrap at most one below-SQ local maximum gets a second look, in rotating grid order. A peak within
++3 dB of SQ uses the same two-of-three RSSI check and ignores FM noise, so digital signals just below SQ
++can still open. A weaker candidate must be within 16 dB of SQ and at least -120 dBm, with noise below
++the FM opening line on both survey and fresh reads; its fresh reads use the FM noise gate. The latter
++starts at least 25 ms after retune completion. The active squelch level selects the VFO noise threshold
++(default level for open squelch), including the FM level-one margin. Strong catches mute below SQ minus
++3 dB and reopen at SQ; near-SQ catches use the SQ minus 3 dB floor for both. Weak FM catches use the FM
++close line plus 3 dB RSSI floor hysteresis until muted; reopening requires the opening criteria.
+ Skipped points stay suppressed until a valid quiet pass. Yellow graph bars indicate the primary SQ
+ criterion, not the secondary noise decision. An exact grid match is still required to sample a frequency.
+ 
+-After retuning to an eligible run's strongest point, FM opens immediately without another RSSI gate.
+-The normal 25 ms polls, quiet tail, manual Skip, ban and digital handoff remain in force.
++The quiet hold after the last audible poll is adaptive: 75 ms for a signal audible under 200 ms, 150 ms
++under 500 ms, 400 ms under 1000 ms, and the configured hold time (1.5 s) otherwise. The normal 25 ms
++polls, manual Skip, ban and digital handoff remain in force.
+ 
+ With an optional 1 kHz logic input, automatic audible FM also checks 50 CTCSS frequencies and 104 DCS
+ codes in either polarity. Two half-second edge counts and a phase check confirm a tone; three matching
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+index d308d05..0eb8ec2 100644
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -88,10 +88,13 @@ During automatic listening, the waveform detector checks standard tones and both
+ alongside the audio detector. Equivalent DCS names describe the same signal. A blank reading means
+ no confirmed result, not necessarily an uncoded signal. The waveform connection is unverified.
+ 
+-Spectrum can also catch a weak cyan peak up to 16 dB below SQ if FM noise is low on both the sweep and
+-a settled recheck. Only one such peak is checked per pass. Raising SQ raises that lower limit too. Choose
+-a step and start frequency that put the wanted channel on the grid. Yellow means the reading reached SQ.
+-Use SK2 to skip a signal until quiet; a long press bans it.
++Before opening the speaker, Spectrum confirms the signal with two fresh reads 25 ms apart (one miss is
++allowed in three). A short impulse that disappears after retuning is skipped without sound. Signals within
++3 dB of SQ are accepted without requiring a clean FM noise reading, so noisy digital traffic near the
++threshold can still open. Weaker cyan peaks up to 16 dB below SQ are checked once per pass and still need
++low FM noise on the sweep and recheck. Raising SQ raises that lower limit too. Choose a step and start
++frequency that put the wanted channel on the grid. Yellow means the reading reached SQ. Use SK2 to skip
++a signal until quiet; a long press bans it.
+ 
+ The fast survey starts at 3 ms. Press **4** to change speed or **6** for 12.5 or 25 kHz. Listen opens
+ on the first eligible peak, including short bursts. Press SK2 to skip or hold it to ban. The marker stays
+@@ -109,9 +112,10 @@ PCM shows `-` for missing audio samples, `0` for quiet or warming up, and `+` fo
+ ERR counts input interruptions in this catch (255 or more displays as 255). The scale returns when listening ends.
+ 
+ In **Tools > Spectrum**, with **Listen** on, the speaker mutes as soon as the signal drops more than 3 dB
+-below the threshold. The radio stays on the same frequency for 1.5 seconds after the last audible signal.
+-If a reply reaches the threshold, the speaker opens again. Otherwise the sweep resumes. Hold **SK1** to
+-hear the marker frequency even below the threshold.
++below the threshold (near-SQ catches use the SQ minus 3 dB floor). The radio stays on the frequency after
++the last audible signal for 75 ms if it was audible for under 200 ms, 150 ms under 500 ms, 400 ms under
++1000 ms, or 1.5 seconds otherwise. If a reply reaches the threshold, the speaker opens again. Otherwise
++the sweep resumes. Hold **SK1** to hear the marker frequency even below the threshold.
+ 
+ ## Frequency Scan
+ 
+diff --git a/tests/host/confirmTest.c b/tests/host/confirmTest.c
+index 7f8dcec..ca7e4d0 100644
+--- a/tests/host/confirmTest.c
++++ b/tests/host/confirmTest.c
+@@ -105,8 +105,9 @@ static uint32_t prepare_peak(bool narrow)
+ 	signal[2] = signal[4] = -99;
+ 	signal[3] = -70;
+ 	for (int i = 0; i < 5; i++) assert(at(3000) == 3);
+-	int n = samples;
+-	assert(at(3000) == 25 && samples == n + 1 && audible);
++	assert(at(3000) == 25 && !audible);
++	assert(at(25000) == 25 && !audible);
++	assert(at(50000) == 25 && audible);
+ 	ui_spectrum_tick();
+ 	assert(ss.listen_hz == current && pinned == current && marker == 3);
+ 	assert(current == start_hz() + step_hz() * 3);
+@@ -116,18 +117,16 @@ static void exercise(bool narrow)
+ {
+ 	uint32_t hz = prepare_peak(narrow);
+ 	signal[3] = -100;
+-	assert(at(8000) == 25 && audible);
++	assert(at(58000) == 25 && audible);
+ 	ui_spectrum_tick();
+ 	assert(pinned == hz && ss.listen_hz == hz && ss.listen_dbm == -100);
+ 	quiet();
+-	at(33000);
+-	assert(!audible);
++	assert(at(83000) == 25 && !audible);
+ 	signal[3] = -100;
+-	at(58000);
+-	assert(audible);
++	assert(at(108000) == 25 && audible);
+ 	quiet();
+-	at(1600000);
+-	assert(!audible && current == hz + step_hz() * 2);
++	assert(at(133000) == 25 && !audible);
++	assert(at(200000) == 3 && current == hz + step_hz() * 2);
+ 	for (int i = 0; i < 16; i++) at(3000);
+ 	ui_spectrum_tick();
+ 	assert(!ss.listen_hz && marker == 3 && target_hz() == hz && wf_rows);
+@@ -138,13 +137,13 @@ static void exercise(bool narrow)
+ 	key(ACT_DIGIT_6, GESTURE_LONG);
+ 	assert(identified == hz && resume);
+ 	hz = prepare_peak(narrow);
+-	at(8000);
++	at(58000);
+ 	key(ACT_SELECT, GESTURE_PRESS);
+ 	assert(captured == hz);
+ 	hz = prepare_peak(narrow);
+-	at(8000);
++	at(58000);
+ 	key(ACT_AB, GESTURE_PRESS);
+-	at(33000);
++	at(83000);
+ 	ui_spectrum_tick();
+ 	assert(!audible && target_hz() == hz);
+ 	key(ACT_ENC_STEP, GESTURE_PRESS);
+@@ -161,7 +160,7 @@ static void exercise(bool narrow)
+ 		if (i == 3) key(ACT_AB, GESTURE_PRESS);
+ 		if (i == 4) key(ACT_USER_2, GESTURE_LONG);
+ 		if (i == 5) key(ACT_DIGIT_0, GESTURE_PRESS);
+-		assert(at(25000) == (i < 3 ? 25 : 3));
++		assert(at(75000) == (i < 3 ? 25 : 3));
+ 		ui_spectrum_tick();
+ 		assert(pinned == hz && !audible && opens == n + 1);
+ 		if (i < 3) assert(ss.listen_hz == hz);
+@@ -169,10 +168,10 @@ static void exercise(bool narrow)
+ 	}
+ 	prepare_peak(narrow);
+ 	key(ACT_MONITOR, GESTURE_DOWN);
+-	at(8000);
++	at(58000);
+ 	assert(audible && current == pinned && pinned != 0);
+ 	key(ACT_MONITOR, GESTURE_UP);
+-	at(25000);
++	at(75000);
+ 	assert(!audible);
+ 	prepare_peak(narrow);
+ 	spectrum_end();
+@@ -215,25 +214,23 @@ static void weak_test(bool narrow)
+ 	int n = samples;
+ 	assert(at(24999) == 1 && samples == n && !audible);
+ 	invalid = true;
+-	assert(at(25000) == 3 && !audible);
++	assert(at(25000) == 25 && !audible);
+ 	invalid = false;
+-	assert(pass() == 25);
+-	noise[i] = 52;
+-	assert(at(25000) == 3 && !audible);
++	assert(at(50000) == 25 && !audible);
+ 	noise[i] = 51;
+-	assert(pass() == 25 && at(25000) == 25 && audible);
++	assert(at(75000) == 25 && audible);
+ 	ui_spectrum_tick();
+ 	assert(ss.listen_dbm == -112 && pinned == hz && target_hz() == hz);
+ 	noise[i] = 54;
+-	assert(at(50000) == 25 && audible);
++	assert(at(100000) == 25 && audible);
+ 	noise[i] = 55;
+-	assert(at(75000) == 25 && !audible);
++	assert(at(125000) == 25 && !audible);
+ 	noise[i] = 52;
+-	assert(at(100000) == 25 && !audible);
++	assert(at(150000) == 25 && !audible);
+ 	noise[i] = 51;
+-	assert(at(125000) == 25 && audible);
++	assert(at(175000) == 25 && audible);
+ 	key(ACT_AB, GESTURE_PRESS);
+-	assert(at(150000) == 3 && !audible);
++	assert(at(200000) == 3 && !audible);
+ 	assert(pass() == 3 && pass() == 3);
+ 	noise[i] = 90;
+ 	assert(pass() == 3);
+@@ -257,6 +254,118 @@ static void weak_test(bool narrow)
+ 	sq_dbm = -100;
+ }
+ 
++static void fresh_window(void)
++{
++	spectrum_leave();
++	spectrum_end();
++	spectrum_blacklist_clear();
++	quiet();
++	memset(noise, 0, sizeof noise);
++	invalid = false;
++	wide = listen = true;
++	settle_i = 0;
++	inited = true;
++	window = (spec_window_t){ .count = 16, .start = 145000000, .step = 4 };
++	spectrum_enter();
++	spectrum_noise_limits(52, 55);
++	spectrum_begin(0);
++	clock_us = 100000;
++	assert(spectrum_run(0) == 3);
++}
++
++static void start_strong_gate(void)
++{
++	fresh_window();
++	signal[3] = -70;
++	for (int i = 0; i < 4; i++)
++		assert(at(3000) == 3);
++	assert(at(3000) == 25 && !audible);
++}
++
++static void gate_test(void)
++{
++	int n = opens;
++	start_strong_gate();
++	assert(opens == n);
++	signal[3] = -120;
++	assert(at(25000) == 25 && !audible);
++	assert(at(50000) == 3 && !audible && opens == n);
++	assert(current == start_hz() + step_hz() * 4);
++
++	n = opens;
++	start_strong_gate();
++	signal[3] = -120;
++	assert(at(25000) == 25 && !audible);
++	signal[3] = -70;
++	assert(at(50000) == 25 && !audible);
++	assert(at(75000) == 25 && audible && opens == n + 1);
++
++	n = opens;
++	start_strong_gate();
++	key(ACT_AB, GESTURE_PRESS);
++	assert(at(25000) == 3 && !audible && opens == n);
++
++	n = opens;
++	start_strong_gate();
++	key(ACT_USER_2, GESTURE_LONG);
++	assert(spectrum_blacklist_count() == 1);
++	assert(at(25000) == 3 && !audible && opens == n);
++}
++
++static void near_test(void)
++{
++	fresh_window();
++	signal[3] = -98;
++	noise[3] = 90;
++	for (int i = 0; i < 4; i++)
++		assert(at(3000) == 3);
++	assert(at(3000) == 25 && !audible);
++	assert(at(25000) == 25 && !audible);
++	assert(at(50000) == 25 && audible);
++	quiet();
++	memset(noise, 0, sizeof noise);
++
++	uint32_t hz = 433812500;
++	spectrum_leave();
++	spectrum_end();
++	spectrum_blacklist_clear();
++	invalid = false;
++	wide = listen = true;
++	settle_i = 0;
++	inited = true;
++	window = (spec_window_t){ .count = 8, .start = 433762500, .step = 4 };
++	spectrum_enter();
++	spectrum_noise_limits(52, 55);
++	spectrum_begin(0);
++	clock_us = 100000;
++	assert(spectrum_run(0) == 3);
++	signal[2] = -101;
++	noise[2] = 90;
++	for (int i = 0; i < 7; i++)
++		assert(at(3000) == 3);
++	assert(at(3000) == 25 && current == hz && !audible);
++	assert(at(25000) == 25 && !audible);
++	assert(at(50000) == 25 && audible);
++	ui_spectrum_tick();
++	assert(ss.listen_hz == hz && ss.listen_dbm == -101 && pinned == hz);
++	assert(at(75000) == 25 && audible);
++}
++
++static void hold_test(void)
++{
++	static const struct { uint32_t last, hold; } cases[] = {
++		{ 75, 75 }, { 250, 150 }, { 550, 400 }, { 1050, 1500 },
++	};
++	for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
++		prepare_peak(false);
++		assert(at(cases[i].last * 1000u) == 25 && audible);
++		quiet();
++		assert(at((cases[i].last + 25) * 1000u) == 25 && !audible);
++		assert(at((cases[i].last + cases[i].hold - 1) * 1000u) == 25 && !audible);
++		assert(at((cases[i].last + cases[i].hold) * 1000u) == 3 && !audible);
++	}
++}
++
+ int main(void)
+ {
+ 	assert(settle_i == 0 && settle_tab[0] == 3);
+@@ -264,6 +373,9 @@ int main(void)
+ 	exercise(true);
+ 	weak_test(false);
+ 	weak_test(true);
+-	puts("PASS Auto5: both widths, fast strong, weak endpoints, timing, noise, skip/ban, marker, ID, graph");
++	gate_test();
++	near_test();
++	hold_test();
++	puts("PASS Auto8: gate, near noisy digital, adaptive hold, weak endpoints, skip/ban, marker, ID, graph");
+ 	return 0;
+ }
