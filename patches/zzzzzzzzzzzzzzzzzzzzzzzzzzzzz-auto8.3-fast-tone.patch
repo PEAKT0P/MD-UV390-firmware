@@ -1,0 +1,228 @@
+diff --git a/core/radio/spec_probe.h b/core/radio/spec_probe.h
+--- a/core/radio/spec_probe.h
++++ b/core/radio/spec_probe.h
+@@ -4,6 +4,7 @@
+ #define PROBE_SETTLE_MS		300u
+ #define PROBE_DCS_SETTLE_MS	350u
+ #define PROBE_CONFIRM_MS	100u
++#define PROBE_SEEN_MS		1000u	// automatic check of an ID the passive observer already has
+ #define PROBE_EDGE_STEP		10u	// 0.1 Hz in Hz x 100 units
+ #define PROBE_EDGE_MARGIN	3000u	// 30 Hz search margin around the matching tones
+ #define PROBE_LO_WORD		3500u
+@@ -286,8 +287,12 @@
+ 	probe.last = probe.index < TONES_CTCSS_COUNT ? (uint8_t)(probe.index - 1u) : (uint8_t)(TONES_CTCSS_COUNT - 1u);
+ 	probe.mode = M_REF_LOW;
+ 	uint16_t first_word = (uint16_t)(tones_ctcss[probe.first] * 10u);
+-	probe.lo = first_word > PROBE_LO_WORD + PROBE_EDGE_MARGIN ?
+-		(uint16_t)(first_word - PROBE_EDGE_MARGIN) : PROBE_LO_WORD;
++	// The tones beside the matching group did not match, so each edge lies between them and the group.
++	if (probe.first)
++		probe.lo = (uint16_t)(tones_ctcss[probe.first - 1u] * 10u);
++	else
++		probe.lo = first_word > PROBE_LO_WORD + PROBE_EDGE_MARGIN ?
++			(uint16_t)(first_word - PROBE_EDGE_MARGIN) : PROBE_LO_WORD;
+ 	probe.hi = first_word;
+ 	probe.mid = (uint16_t)((probe.lo + probe.hi) / 2u);
+ 	probe.step = 0;
+@@ -396,8 +401,11 @@
+ 		probe.lower_edge = probe.hi;
+ 		uint16_t last_word = (uint16_t)(tones_ctcss[probe.last] * 10u);
+ 		probe.lo = last_word;
+-		probe.hi = last_word + PROBE_EDGE_MARGIN < PROBE_HI_WORD ?
+-			(uint16_t)(last_word + PROBE_EDGE_MARGIN) : PROBE_HI_WORD;
++		if (probe.last + 1u < TONES_CTCSS_COUNT)
++			probe.hi = (uint16_t)(tones_ctcss[probe.last + 1u] * 10u);
++		else
++			probe.hi = last_word + PROBE_EDGE_MARGIN < PROBE_HI_WORD ?
++				(uint16_t)(last_word + PROBE_EDGE_MARGIN) : PROBE_HI_WORD;
+ 		if (probe.hi <= probe.lo)
+ 			probe.hi = (uint16_t)(probe.lo + PROBE_EDGE_STEP);
+ 		probe.mid = (uint16_t)((probe.lo + probe.hi) / 2u);
+@@ -447,6 +455,19 @@
+ 	}
+ }
+ 
++// The passive observer's ID, or a remembered one: check that single candidate before any search.
++static void probe_use_hint(uint8_t type, uint16_t value)
++{
++	probe.mode = M_HINT;
++	probe.hint_type = type;
++	probe.hint_value = value;
++	probe.candidate = type == TONE_CTCSS ? (uint16_t)(value * 10u) :
++		(uint16_t)(value | (type == TONE_DCS_INV ? RX_DIAG_DCS_INV : 0));
++	taskENTER_CRITICAL();
++	st.candidate = probe.candidate;
++	taskEXIT_CRITICAL();
++}
++
+ static void probe_step(uint32_t now)
+ {
+ 	if (probe.restart) {
+@@ -456,6 +477,7 @@
+ 		probe.restart = false;
+ 	}
+ 	if (!probe.active) {
++		uint32_t seen = st.sub_id;	// observe(false) clears it
+ 		observe(false);
+ 		if (!probe_save_call()) {
+ 			probe_stop(PROBE_ERROR, true);
+@@ -505,18 +527,19 @@
+ 		}
+ 		probe.hint_type = TONE_NONE;
+ 		probe.hint_value = 0;
+-		if (!probe.retry) {
++		if (!probe.retry && seen) {
++			unsigned normal = (seen >> 16) & 255u, inverse = seen >> 24;
++			if (seen <= UINT16_MAX)
++				probe_use_hint(TONE_CTCSS, (uint16_t)seen);
++			else if (normal)
++				probe_use_hint(TONE_DCS, tones_dcs[normal - 1u]);
++			else if (inverse)
++				probe_use_hint(TONE_DCS_INV, tones_dcs[inverse - 1u]);
++		} else if (!probe.retry) {
+ 			for (unsigned i = 0; i < sizeof hints / sizeof *hints; i++) {
+ 				if (!hints[i].hz || hints[i].hz != st.listen_hz)
+ 					continue;
+-				probe.mode = M_HINT;
+-				probe.hint_type = hints[i].type;
+-				probe.hint_value = hints[i].value;
+-				probe.candidate = hints[i].type == TONE_CTCSS ? (uint16_t)(hints[i].value * 10u) :
+-					(uint16_t)(hints[i].value | (hints[i].type == TONE_DCS_INV ? RX_DIAG_DCS_INV : 0));
+-				taskENTER_CRITICAL();
+-				st.candidate = probe.candidate;
+-				taskEXIT_CRITICAL();
++				probe_use_hint(hints[i].type, hints[i].value);
+ 				break;
+ 			}
+ 		}
+@@ -529,8 +552,9 @@
+ 		if (probe.mode == M_SCAN || probe.mode == M_GROUP)
+ 			word = (uint16_t)(tones_ctcss[probe.index] * 10u);
+ 		else if (probe.mode == M_DCS) {
+-			unsigned code_i = probe.index / 2u;
+-			bool inv = (probe.index & 1u) != 0;
++			// All normal codes first. Each inverted standard code is also some normal code on air.
++			unsigned code_i = probe.index % TONES_DCS_COUNT;
++			bool inv = probe.index >= TONES_DCS_COUNT;
+ 			word = (uint16_t)(tones_dcs[code_i] | (inv ? RX_DIAG_DCS_INV : 0));
+ 		} else if (probe.mode == M_DCS_VERIFY)
+ 			word = probe.candidate;
+diff --git a/core/radio/spectrum.c b/core/radio/spectrum.c
+--- a/core/radio/spectrum.c
++++ b/core/radio/spectrum.c
+@@ -748,7 +748,7 @@
+ 		if (audible && !st.manual && !probe.attempted && probe_available()) {
+ 			uint32_t age = now_ms - probe.audible_since;
+ 			st.wait_s = age < 5000u ? age / 1000u : 5;
+-			if (age >= 5000u)
++			if (age >= 5000u || (st.sub_id && age >= PROBE_SEEN_MS))
+ 				probe.requested = true;
+ 		}
+ 		if (audible && probe.requested) {
+diff --git a/tests/host/probeTest.c b/tests/host/probeTest.c
+--- a/tests/host/probeTest.c
++++ b/tests/host/probeTest.c
+@@ -403,7 +403,7 @@
+ }
+ // A carrier drop must not resume a search that has no position of its own: neither an older signal's
+ // cursor nor a finished pass that still waits for its full retry.
+-static void manual_peak(uint16_t ctcss, uint16_t dcs)
++static void new_peak(uint16_t ctcss, uint16_t dcs)
+ {
+ 	rx_word = ctcss;
+ 	rx_dcs_code = dcs;
+@@ -418,6 +418,11 @@
+ 	assert(!spectrum_consume_ptt(false));
+ 	test_start += 25000;
+ 	prepare_peak(false);
++}
++
++static void manual_peak(uint16_t ctcss, uint16_t dcs)
++{
++	new_peak(ctcss, dcs);
+ 	key(ACT_DIGIT_7, GESTURE_LONG);
+ }
+ 
+@@ -435,6 +440,61 @@
+ 	spectrum_end();
+ }
+ 
++// A 77.0 Hz square wave on the tone pin, 25 samples per tick: the passive observer reads it like a real tone.
++static unsigned pin_left, pin_ms;
++static uint32_t pin_dcs;	// 23-bit word at 134.4 bit/s, 0 for the CTCSS square wave
++static int pin_level(void)
++{
++	if (!pin_left)
++		return -1;
++	pin_left--;
++	unsigned ms = pin_ms++;
++	return pin_dcs ? (pin_dcs >> (ms * 1344u / 10000u % 23u)) & 1u : (ms * 154u / 1000u) & 1u;
++}
++
++static void seen_tick(void)
++{
++	pin_left = 25;
++	tick();
++}
++
++static void observed_case(uint16_t ctcss, uint16_t dcs, uint8_t type, uint16_t value, bool manual)
++{
++	pin_ms = 0;
++	pin_dcs = dcs ? subaudio_dcs_word(dcs) : 0;
++	new_peak(ctcss, dcs);
++	ctc_writes = dcs_writes = 0;
++	unsigned t = 0;
++	if (manual) {
++		while (!ss.sub_id && t++ < 120)
++			seen_tick();
++		assert(ss.sub_id);
++		key(ACT_DIGIT_7, GESTURE_LONG);
++		t = 0;
++	}
++	while (ss.result != PROBE_DONE && t < 160) {
++		seen_tick();
++		t++;
++	}
++	printf("%s: %.1f s\n", manual ? "long 7" : "auto", t * 0.025);
++	assert(ss.result == PROBE_DONE && ss.has_tone && ss.found_type == type && ss.found == value);
++	assert(ctc_writes + dcs_writes == 1);	// one candidate, no search
++	assert(t < (manual ? 40u : 160u));
++	spectrum_leave();
++	spectrum_end();
++}
++
++static void observed_id(void)
++{
++	mock.css_level = pin_level;
++	puts("The observed tone or code is checked first");
++	observed_case(7700, 0, TONE_CTCSS, 770, true);
++	observed_case(7700, 0, TONE_CTCSS, 770, false);
++	observed_case(0, 023, TONE_DCS, 023, true);
++	observed_case(0, 023, TONE_DCS, 023, false);
++	mock.css_level = NULL;
++}
++
+ static void pause_regressions(void)
+ {
+ 	puts("Signal drop before the first probe step");
+@@ -519,6 +579,7 @@
+ 	scenario("Restore corrupt 4E readback", DONE, CORRUPT_4E);
+ 	scenario("Restore read 3A failure", DONE, READ_3A);
+ 	pause_regressions();
++	observed_id();
+ 	puts("PASS RX probe CTCSS/DCS search, center refinement, restore and PTT");
+ 	return 0;
+ }
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -111,7 +111,8 @@
+ GPIO/PCM diagnostic row: `CSS: --`, `CSS: Wait 3/5s`, `CSS: Scan 12/50 100.0`, `CSS: Check 100.0`, `CSS: DCS
+ 12/208 D023N`, a confirmed tone/code, `CSS: None` after a complete pass, or `Last <frequency> <tone>` after the
+ signal has gone. If a signal stays audible for 5 seconds, the search starts automatically without interrupting
+-audio or holding the frequency. It never filters audio and does not delay the sweep. On other builds, the
++audio or holding the frequency. When the passive decoder has already read a tone or code, the check of that one
++candidate starts after 1 second, and a long press of 7 tries it first. A full search follows if it does not match. It never filters audio and does not delay the sweep. On other builds, the
+ diagnostic row shows `GPIO:77 PCM:+ ERR:0`: GPIO counts transitions in the last complete half second, not
+ decoded Hz; `-` means no samples yet, `.` means collecting, and `L` or `H` means steady low or high. PCM shows
+ `-` for missing audio samples, `0` for quiet or warming up, and `+` for activity. ERR counts input interruptions
