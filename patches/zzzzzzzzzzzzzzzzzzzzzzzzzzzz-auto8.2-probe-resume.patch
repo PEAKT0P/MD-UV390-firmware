@@ -1,0 +1,91 @@
+diff --git a/core/radio/spec_probe.h b/core/radio/spec_probe.h
+--- a/core/radio/spec_probe.h
++++ b/core/radio/spec_probe.h
+@@ -168,9 +168,14 @@
+ 		probe_stop(PROBE_ERROR, true);
+ 		return;
+ 	}
++	// Keep the cursor only if there is one. A search that has not taken the receiver yet would resume an
++	// older signal's mode and index; a pending full retry would resume past the end of the DCS table.
++	if (probe.restart)
++		probe.paused = false;
++	else if (probe.active)
++		probe.paused = true;
+ 	probe.active = false;
+ 	probe.restart = false;
+-	probe.paused = true;
+ 	taskENTER_CRITICAL();
+ 	probe.requested = true;
+ 	st.checking = false;
+diff --git a/tests/host/probeTest.c b/tests/host/probeTest.c
+--- a/tests/host/probeTest.c
++++ b/tests/host/probeTest.c
+@@ -401,6 +401,60 @@
+ 	printf("PTT blocked save=%u prep=%u write=%u read=%u restore=%u; last read included; held=blocked fresh=%s\n",
+ 	       calls[0], calls[1], calls[2], calls[3], calls[4], blocked ? "blocked" : "allowed");
+ }
++// A carrier drop must not resume a search that has no position of its own: neither an older signal's
++// cursor nor a finished pass that still waits for its full retry.
++static void manual_peak(uint16_t ctcss, uint16_t dcs)
++{
++	rx_word = ctcss;
++	rx_dcs_code = dcs;
++	rx_dcs_inv = false;
++	css_locked = probe_locked = false;
++	bad = OK;
++	ctc_writes = dcs_writes = write_half = dcs_half = write_kind = 0;
++	at1846s_attach(&dev, &bus);
++	dev.page = 0;
++	for (unsigned i = 0; i < PROBE_N; i++)
++		words[probe_regs[i]] = baseline[i];
++	assert(!spectrum_consume_ptt(false));
++	test_start += 25000;
++	prepare_peak(false);
++	key(ACT_DIGIT_7, GESTURE_LONG);
++}
++
++static void drop_and_return(void)
++{
++	quiet();
++	tick();
++	tick();
++	ctc_writes = dcs_writes = 0;
++	signal[3] = -70;
++	for (int i = 0; i < 40; i++)
++		tick();
++	assert(ctc_writes && !dcs_writes && ss.phase == 0);
++	spectrum_leave();
++	spectrum_end();
++}
++
++static void pause_regressions(void)
++{
++	puts("Signal drop before the first probe step");
++	manual_peak(0, 0023);
++	for (int i = 0; i < 8000 && ss.result != PROBE_DONE; i++)
++		tick();
++	spectrum_leave();
++	spectrum_end();
++	manual_peak(7700, 0);
++	drop_and_return();
++
++	puts("Signal drop while a full retry is pending");
++	manual_peak(0, 0);
++	while (dcs_writes < 2u * TONES_DCS_COUNT)
++		tick();
++	for (int i = 0; i < 14; i++)	// the last code settles, fails and queues the retry
++		tick();
++	drop_and_return();
++}
++
+ int main(void)
+ {
+ 	mock.css_unsafe = css_unsafe;
+@@ -464,6 +518,7 @@
+ 	scenario("Restore lost 4E write", DONE, LOST_4E);
+ 	scenario("Restore corrupt 4E readback", DONE, CORRUPT_4E);
+ 	scenario("Restore read 3A failure", DONE, READ_3A);
++	pause_regressions();
+ 	puts("PASS RX probe CTCSS/DCS search, center refinement, restore and PTT");
+ 	return 0;
+ }
