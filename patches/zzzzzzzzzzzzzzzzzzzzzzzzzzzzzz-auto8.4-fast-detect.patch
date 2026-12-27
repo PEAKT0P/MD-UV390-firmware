@@ -1,0 +1,505 @@
+diff --git a/core/radio/spec_observe.h b/core/radio/spec_observe.h
+--- a/core/radio/spec_observe.h
++++ b/core/radio/spec_observe.h
+@@ -14,15 +14,16 @@
+ 	-901,-1672,-2751,-4643,-6569,-7424,-8547,-10565,-12611,-13508
+ };
+ _Static_assert(sizeof coeff / sizeof *coeff == TONES_CTCSS_COUNT, "tone table");
++#define TONE_WINDOW	160u	// 200 ms at 800 Hz
++#define TONE_HALF	(TONE_WINDOW / 2u)
+ static struct {
+-	int16_t bins[TONES_CTCSS_COUNT][2];
+-	uint32_t energy, words[6], dc_clock;
++	int16_t bins[2][TONES_CTCSS_COUNT][2];
++	uint32_t energy[2], words[6], dc_clock;
+ 	int32_t dc, smooth;
+-	uint16_t count, previous, ct, digital, prior, phase;
+-	uint8_t repeats, bits, warm, quiet;
+-	bool clipped;
++	uint16_t count, previous, ct, digital, phase;
++	uint8_t bits, warm, quiet, clipped, second_window;
+ } detector;
+-_Static_assert(sizeof detector <= 280, "tone state");
++_Static_assert(sizeof detector <= 480, "tone state");
+ 
+ // DCS is LSB first, positive for one. There is no frame sync: enumerate the
+ // rotations with a valid marker and parity. Keep both equivalent names.
+@@ -47,7 +48,7 @@
+ 	return labels;
+ }
+ 
+-static uint16_t confirm_words(const uint32_t *words, uint16_t *prior, uint8_t *repeats)
++static uint16_t confirm_words(const uint32_t *words)
+ {
+ 	uint16_t match = 0;
+ 	unsigned votes = 0;
+@@ -62,14 +63,7 @@
+ 		match = code;
+ 		votes++;
+ 	}
+-	if (votes < 2)
+-		match = 0;
+-	if (match != *prior)
+-		*repeats = 0;
+-	*prior = match;
+-	if (*repeats < 3)
+-		(*repeats)++;
+-	return *repeats == 3 ? match : 0;
++	return votes >= 2 ? match : 0;
+ }
+ 
+ #include "radio/spec_wave.h"
+@@ -88,45 +82,102 @@
+ 	if (++detector.bits < 23)
+ 		return;
+ 	detector.bits = 0;
+-	detector.digital = confirm_words(detector.words, &detector.prior, &detector.repeats);
++	detector.digital = confirm_words(detector.words);
+ }
+ 
+-static void tone_sample(int x)
++static uint32_t tone_power(unsigned b, unsigned i)
++{
++	int s = detector.bins[b][i][0], a = detector.bins[b][i][1];
++	return (uint32_t)(s * s) + (uint32_t)(a * a) - (uint32_t)(((coeff[i] * a) >> 14) * s);
++}
++
++static void tone_window_step(unsigned b, int x, bool end)
+ {
+-	// A bounded input and saturation keep the resonators in signed 16 bits.
+-	x /= 8;
+-	x = x > 90 ? 90 : x < -90 ? -90 : x;
+-	detector.energy += x * x;
+ 	uint32_t best = 0, second = 0;
+ 	uint16_t hz = 0;
+-	bool end = ++detector.count == 320;
++	unsigned best_i = 0;
+ 	for (unsigned i = 0; i < TONES_CTCSS_COUNT; i++) {
+-		int a = detector.bins[i][0], b = detector.bins[i][1];
+-		int s = x + ((coeff[i] * a + 8192) >> 14) - b;
++		int a = detector.bins[b][i][0], p = detector.bins[b][i][1];
++		int s = x + ((coeff[i] * a + 8192) >> 14) - p;
+ 		if (s > 32767 || s < -32768) {
+-			detector.clipped = true;
++			detector.clipped |= (uint8_t)(1u << b);
+ 			s = 0;
+ 		}
+-		detector.bins[i][0] = end ? 0 : s;
+-		detector.bins[i][1] = end ? 0 : a;
++		detector.bins[b][i][0] = (int16_t)s;
++		detector.bins[b][i][1] = (int16_t)a;
+ 		if (end) {
+-			uint32_t power = (uint32_t)(s*s) + (uint32_t)(a*a) - (uint32_t)(((coeff[i]*a) >> 14)*s);
++			uint32_t power = (uint32_t)(s * s) + (uint32_t)(a * a) -
++				(uint32_t)(((coeff[i] * a) >> 14) * s);
+ 			if (power > best) {
+ 				second = best;
+ 				best = power;
++				best_i = i;
+ 				hz = tones_ctcss[i];
+ 			} else if (power > second) {
+ 				second = power;
+ 			}
+ 		}
+ 	}
+-	if (end) {
+-		if (detector.clipped || detector.energy < 3200 || best < detector.energy * 115u || second > best / 3)
+-			hz = 0;
+-		detector.ct = detector.previous == hz ? hz : 0;
+-		detector.previous = hz;
+-		detector.count = detector.energy = 0;
+-		detector.clipped = false;
++	if (!end)
++		return;
++	if (best && best_i && best_i + 1u < TONES_CTCSS_COUNT) {
++		uint32_t p0 = tone_power(b, best_i - 1u), p2 = tone_power(b, best_i + 1u);
++		int32_t x0 = (int32_t)tones_ctcss[best_i - 1u] - (int32_t)tones_ctcss[best_i];
++		int32_t x2 = (int32_t)tones_ctcss[best_i + 1u] - (int32_t)tones_ctcss[best_i];
++		int64_t d0 = (int64_t)x0 * (x0 - x2);
++		int64_t d1 = (int64_t)(-x0) * x2;
++		int64_t d2 = (int64_t)x2 * (x2 - x0);
++		int64_t an = (int64_t)p0 * d1 * d2 + (int64_t)best * d0 * d2 + (int64_t)p2 * d0 * d1;
++		int64_t num = (int64_t)p0 * x2 * d1 * d2 + (int64_t)best * (x0 + x2) * d0 * d2 +
++			(int64_t)p2 * x0 * d0 * d1;
++		if (an > 0) {
++			int32_t est = (int32_t)tones_ctcss[best_i] + (int32_t)(num / (2 * an));
++			uint32_t near = UINT32_MAX;
++			for (unsigned i = 0; i < TONES_CTCSS_COUNT; i++) {
++				uint32_t d = est > (int32_t)tones_ctcss[i] ?
++					(uint32_t)(est - (int32_t)tones_ctcss[i]) :
++					(uint32_t)((int32_t)tones_ctcss[i] - est);
++				if (d < near) {
++					near = d;
++					hz = tones_ctcss[i];
++				}
++			}
++		}
++	}
++	for (unsigned i = 0; i < TONES_CTCSS_COUNT; i++) {
++		detector.bins[b][i][0] = 0;
++		detector.bins[b][i][1] = 0;
++	}
++	if ((detector.clipped & (1u << b)) || detector.energy[b] < TONE_WINDOW * 10u ||
++	    best < detector.energy[b] * (TONE_WINDOW * 115u / 320u) || second > best / 2u)
++		hz = 0;
++	detector.clipped &= (uint8_t)~(1u << b);
++	detector.energy[b] = 0;
++	detector.ct = detector.previous == hz ? hz : 0;
++	detector.previous = hz;
++}
++
++static void tone_sample(int x)
++{
++	// A bounded input and saturation keep the resonators in signed 16 bits.
++	x /= 8;
++	x = x > 90 ? 90 : x < -90 ? -90 : x;
++	unsigned idx = detector.count;
++	detector.count = idx + 1u == TONE_WINDOW ? 0 : (uint16_t)(idx + 1u);
++	if (idx == TONE_HALF) {
++		memset(detector.bins[1], 0, sizeof detector.bins[1]);
++		detector.energy[1] = 0;
++		detector.clipped &= (uint8_t)~2u;
++		detector.second_window = 1;
++	}
++	detector.energy[0] += (uint32_t)(x * x);
++	tone_window_step(0, x, idx + 1u == TONE_WINDOW);
++	if (detector.second_window) {
++		detector.energy[1] += (uint32_t)(x * x);
++		bool end = idx + 1u == TONE_HALF;
++		tone_window_step(1, x, end);
++		if (end)
++			detector.second_window = 0;
+ 	}
+ }
+ 
+@@ -136,6 +187,7 @@
+ 	if (board.radio->css_capture)
+ 		board.radio->css_capture(on);
+ 	memset(&wave, 0, sizeof wave);
++	memset(&wave_display, 0, sizeof wave_display);
+ 	memset(&detector, 0, sizeof detector);
+ 	st.sub_id = 0;
+ 	st.gpio_edges = SPEC_GPIO_NONE;
+diff --git a/core/radio/spec_wave.h b/core/radio/spec_wave.h
+--- a/core/radio/spec_wave.h
++++ b/core/radio/spec_wave.h
+@@ -1,37 +1,51 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // One sample per millisecond. Bound the phase of every transition, not just the edge count.
++#define WAVE_WINDOW	200u	// 200 ms, overlapping by half for a faster CTCSS ID
++#define WAVE_HALF	(WAVE_WINDOW / 2u)
++typedef struct {
++	uint16_t age, edges, first, last;
++	uint8_t level;
++	bool bad;
++} wave_win_t;
+ static struct {
+ 	uint32_t words[6];
+-	uint16_t phase, digital, prior, ct, age, edges, previous, first, last;
+-	uint8_t bits, repeats, level;
+-	bool bad;
++	wave_win_t win[2];
++	uint16_t phase, digital, ct, count, previous;
++	uint8_t bits, active;
+ } wave;
++static struct {
++	uint16_t age, edges;
++	uint8_t level;
++} wave_display;
+ 
+-static void wave_edge(unsigned level)
++static bool wave_edge(unsigned b, unsigned level)
+ {
+-	if (!wave.age)
+-		wave.level = level;
+-	if (level != wave.level) {
+-		wave.level = level;
+-		if (!wave.edges) {
+-			wave.first = wave.age;
++	wave_win_t *w = &wave.win[b];
++	if (!w->age)
++		w->level = (uint8_t)level;
++	if (level != w->level) {
++		w->level = (uint8_t)level;
++		if (!w->edges) {
++			w->first = w->age;
+ 		} else if (wave.previous) {
+-			int error = (wave.age - wave.first) * wave.previous - 5000 * wave.edges;
++			int error = (w->age - w->first) * wave.previous - 5000 * w->edges;
+ 			if (error < -3100 || error > 3100)
+-				wave.bad = true;
++				w->bad = true;
+ 		}
+-		wave.edges++;
+-		wave.last = wave.age;
++		w->edges++;
++		w->last = w->age;
+ 	}
+-	if (++wave.age < 500)
+-		return;
+-	st.gpio_edges = wave.edges ? (int)wave.edges : wave.level ? SPEC_GPIO_HIGH : SPEC_GPIO_LOW;
+-	// Use the span between observed edges, excluding both partial half cycles.
++	return ++w->age == WAVE_WINDOW;
++}
++
++static void wave_eval(unsigned b)
++{
++	wave_win_t *w = &wave.win[b];
+ 	uint16_t candidate = 0;
+ 	for (unsigned i = 0; i < TONES_CTCSS_COUNT; i++) {
+-		int delta = (wave.last - wave.first) * tones_ctcss[i] - ((int)wave.edges - 1) * 5000;
+-		if (wave.edges > 60 && delta > -3000 && delta < 3000) {
++		int delta = (int)(w->last - w->first) * tones_ctcss[i] - ((int)w->edges - 1) * 5000;
++		if (w->edges > 20 && delta > -3000 && delta < 3000) {
+ 			if (candidate) {
+ 				candidate = 0;
+ 				break;
+@@ -39,15 +53,42 @@
+ 			candidate = tones_ctcss[i];
+ 		}
+ 	}
+-	wave.ct = !wave.bad && candidate == wave.previous ? candidate : 0;
++	wave.ct = !w->bad && candidate == wave.previous ? candidate : 0;
+ 	wave.previous = candidate;
+-	wave.bad = false;
+-	wave.edges = wave.age = 0;
+ }
+ 
+ static void wave_sample(unsigned level)
+ {
+-	wave_edge(level);
++	if (!wave_display.age)
++		wave_display.level = (uint8_t)level;
++	if (level != wave_display.level) {
++		wave_display.level = (uint8_t)level;
++		wave_display.edges++;
++	}
++	if (++wave_display.age == 500) {
++		st.gpio_edges = wave_display.edges ? (int)wave_display.edges :
++			wave_display.level ? SPEC_GPIO_HIGH : SPEC_GPIO_LOW;
++		wave_display.age = wave_display.edges = 0;
++	}
++	unsigned idx = wave.count;
++	wave.count = idx + 1u == WAVE_WINDOW ? 0 : (uint16_t)(idx + 1u);
++	if (idx == WAVE_HALF) {
++		memset(&wave.win[1], 0, sizeof wave.win[1]);
++		wave.active |= 2u;
++	}
++	bool end0 = wave_edge(0, level);
++	if (wave.active & 2u) {
++		bool end1 = wave_edge(1, level);
++		if (end1) {
++			wave_eval(1);
++			memset(&wave.win[1], 0, sizeof wave.win[1]);
++			wave.active &= (uint8_t)~2u;
++		}
++	}
++	if (end0) {
++		wave_eval(0);
++		memset(&wave.win[0], 0, sizeof wave.win[0]);
++	}
+ 	// 134.4 / 1000 = 84 / 625. Each phase takes exactly one level per bit.
+ 	unsigned phase = (wave.phase + 624u) / 625u;
+ 	wave.phase += 504;
+@@ -58,7 +99,7 @@
+ 	wave.phase -= 3750;
+ 	if (++wave.bits == 23) {
+ 		wave.bits = 0;
+-		wave.digital = confirm_words(wave.words, &wave.prior, &wave.repeats);
++		wave.digital = confirm_words(wave.words);
+ 	}
+ }
+ 
+@@ -71,6 +112,7 @@
+ 		if (level < 0) {
+ 			if (level < -1) {
+ 				memset(&wave, 0, sizeof wave);
++				memset(&wave_display, 0, sizeof wave_display);
+ 				st.gpio_edges = SPEC_GPIO_NONE;
+ 				if (st.losses < UINT8_MAX)
+ 					st.losses++;
+diff --git a/core/radio/spec_probe.h b/core/radio/spec_probe.h
+--- a/core/radio/spec_probe.h
++++ b/core/radio/spec_probe.h
+@@ -1,10 +1,9 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Included by spectrum.c. UI requests are serialized separately from radio-task I/O.
+-#define PROBE_SETTLE_MS		300u
+-#define PROBE_DCS_SETTLE_MS	350u
+-#define PROBE_CONFIRM_MS	100u
+-#define PROBE_SEEN_MS		1000u	// automatic check of an ID the passive observer already has
++#define PROBE_SETTLE_MS		150u
++#define PROBE_DCS_SETTLE_MS	250u
++#define PROBE_CONFIRM_MS	50u
+ #define PROBE_EDGE_STEP		10u	// 0.1 Hz in Hz x 100 units
+ #define PROBE_EDGE_MARGIN	3000u	// 30 Hz search margin around the matching tones
+ #define PROBE_LO_WORD		3500u
+diff --git a/core/radio/spectrum.c b/core/radio/spectrum.c
+--- a/core/radio/spectrum.c
++++ b/core/radio/spectrum.c
+@@ -748,7 +748,7 @@
+ 		if (audible && !st.manual && !probe.attempted && probe_available()) {
+ 			uint32_t age = now_ms - probe.audible_since;
+ 			st.wait_s = age < 5000u ? age / 1000u : 5;
+-			if (age >= 5000u || (st.sub_id && age >= PROBE_SEEN_MS))
++			if (age >= 5000u || st.sub_id)
+ 				probe.requested = true;
+ 		}
+ 		if (audible && probe.requested) {
+diff --git a/tests/host/probeTest.c b/tests/host/probeTest.c
+--- a/tests/host/probeTest.c
++++ b/tests/host/probeTest.c
+@@ -433,7 +433,7 @@
+ 	tick();
+ 	ctc_writes = dcs_writes = 0;
+ 	signal[3] = -70;
+-	for (int i = 0; i < 40; i++)
++	for (int i = 0; i < 12; i++)
+ 		tick();
+ 	assert(ctc_writes && !dcs_writes && ss.phase == 0);
+ 	spectrum_leave();
+@@ -479,7 +479,7 @@
+ 	printf("%s: %.1f s\n", manual ? "long 7" : "auto", t * 0.025);
+ 	assert(ss.result == PROBE_DONE && ss.has_tone && ss.found_type == type && ss.found == value);
+ 	assert(ctc_writes + dcs_writes == 1);	// one candidate, no search
+-	assert(t < (manual ? 40u : 160u));
++	assert(t < (manual ? 20u : 28u));
+ 	spectrum_leave();
+ 	spectrum_end();
+ }
+@@ -510,7 +510,7 @@
+ 	manual_peak(0, 0);
+ 	while (dcs_writes < 2u * TONES_DCS_COUNT)
+ 		tick();
+-	for (int i = 0; i < 14; i++)	// the last code settles, fails and queues the retry
++	for (int i = 0; i < 10; i++)	// the last code settles, fails and queues the retry
+ 		tick();
+ 	drop_and_return();
+ }
+diff --git a/tests/host/observeTest.c b/tests/host/observeTest.c
+--- a/tests/host/observeTest.c
++++ b/tests/host/observeTest.c
+@@ -228,6 +228,55 @@
+ 	assert(audible);
+ 	return ss.sub_id;
+ }
++
++static uint32_t fast_run(int tone, uint32_t word, int noise, unsigned *ms)
++{
++	prepare_peak(false);
++	audio_mux_service(hal_millis());
++	assert(callback && audible && !ss.sub_id);
++	for (unsigned j = 0; j < 60; j++) {
++		int16_t input[160], output[160];
++		for (int i = 0; i < 160; i++) {
++			int k = j * 160 + i;
++			seed = seed * 1664525u + 1013904223u;
++			int x = ((int)(seed >> 16) - 32768) * noise / 32768;
++			if (tone)
++				x += (int)(500 * sin(2 * M_PI * k * tone / 80000.));
++			if (word)
++				x += (word >> ((k * 21 / 1250) % 23)) & 1 ? 500 : -500;
++			input[i] = x;
++		}
++		clock_us += 20000;
++		callback(input, output, NULL);
++		spectrum_run(hal_millis());
++		ui_spectrum_tick();
++		if (ss.sub_id) {
++			*ms = (j + 1u) * 20u;
++			return ss.sub_id;
++		}
++	}
++	*ms = 0;
++	return ss.sub_id;
++}
++
++static void fast_test(void)
++{
++	unsigned ms;
++	uint32_t got = fast_run(770, 0, 30, &ms);
++	printf("fast CTCSS 77.0: %u ms\n", ms);
++	assert(got == 770 && ms && ms <= 500);
++	got = fast_run(670, 0, 30, &ms);
++	printf("fast CTCSS 67.0: %u ms\n", ms);
++	assert(got == 670 && ms && ms <= 500);
++	uint32_t word = subaudio_dcs_word(023);
++	got = fast_run(0, word, 30, &ms);
++	printf("fast DCS D023N: %u ms\n", ms);
++	assert(((got >> 16) & 255) == 1 && ms && ms <= 400);
++	got = fast_run(0, word ^ 0x7fffff, 30, &ms);
++	printf("fast DCS D023I: %u ms\n", ms);
++	assert((got >> 24) == 1 && ms && ms <= 400);
++}
++
+ int main(void)
+ {
+ 	audio_mux_reset();
+@@ -248,6 +297,7 @@
+ 			if (!i && !inv) assert(strstr(info,"D023N/D047I"));
+ 		}
+ 	}
++	fast_test();
+ 	assert(!run(0,0,0,false));
+ 	redraw("GPIO:- PCM:0 ERR:0");
+ 	assert(!run(0,0,1000,true));
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -252,8 +252,8 @@
+ polls, manual Skip, ban and digital handoff remain in force.
+ 
+ With an optional 1 kHz logic input, automatic audible FM also checks 50 CTCSS frequencies and 104 DCS
+-codes in either polarity. Two half-second edge counts and a phase check confirm a tone; three matching
+-23-bit words with at least two sampling phases confirm DCS. The PCM path remains independent. Conflicting
++codes in either polarity. Two overlapping 200 ms edge counts and a phase check confirm a tone; a 23-bit
++word with at least two agreeing sampling phases confirms DCS. The PCM path remains independent. Conflicting
+ confirmed results are suppressed. Muting, giving up the receiver, or changing targets ends capture.
+ The first logic sample after starting or draining a loss sets the cycle reference; only consecutive ticks
+ are timed. A gap or full queue discards the partial window. On builds without `SPEC_RX_SCAN`, the scale row reports transitions within the
+@@ -265,10 +265,12 @@
+ The input task consumes the Spectrum PTT press before dispatch to the radio; the UI uses it as OK.
+ 
+ `CONFIG_SPEC_OBSERVE` reads a private decimated copy of the 8 kHz input during audible automatic FM.
+-Two consistent 400 ms tone windows or three repeated 23-bit words with multiple agreeing sampling phases
+-are required. DCS uses 134.4 bit/s, low bit first, positive for one in normal polarity. Equivalent cyclic
+-names are displayed together. Mute, stream gaps and session changes discard evidence. Identification
+-never changes tuning, squelch or audio. Hardware filtering and polarity may affect the result.
++Two consistent overlapping 200 ms tone windows (half-window steps) or a 23-bit word with at least two
++agreeing sampling phases are required. A tone window uses the Goertzel bank and a parabolic peak estimate
++to snap to the nearest standard tone. DCS uses 134.4 bit/s, low bit first, positive for one in normal
++polarity. Equivalent cyclic names are displayed together. Mute, stream gaps and session changes discard
++evidence. Identification never changes tuning, squelch or audio. Hardware filtering and polarity may
++affect the result.
+ 
+ Tools > Spectrum, or a long 5 on the home screen, sweeps a range of points and shows the signal strength of each: a
+ graph from -130 to -40 dBm, a waterfall of the last sweeps under it, a marker and the listen threshold.
+@@ -1014,11 +1016,11 @@
+ 
+ During automatic FM playback, long 7 suspends waveform observation and holds the receiver without changing the audio gate. The radio task polls every 25 ms. It uses the AT1846S match flags (0x1C) and never trusts the 0x4D readback: the chip can return unrelated values while the written word still reaches the detector.
+ 
+-The board locks transmission before reading the seven full CSS words twice. It clears 0x4A/0x4B/0x4C, clears the TX selection in 0x4E and sets the CTCSS2 detector mode (0x3A[4:0] = 0x0008). CTCSS candidates are written directly to 0x4D with the driver's 0x5B threshold for that candidate. On the MD-UV380 family the search is compiled for both the 5 W and 10 W variants when GPS is off; both use the same AT1846S I2C detector and safety guard. After a 300 ms settle a match (0x1C bit 8) must be seen twice 100 ms apart. Pass 1 tests the 50 standard CTCSS tones. On the first match it checks the neighbouring tones, finds the lower and upper edges of the match window with 0.1 Hz candidate steps inside a 30 Hz margin, takes the center, snaps to the nearest standard CTCSS tone and verifies it. A failed verification resumes the scan after that local group; the unverified nearest tone is never reported. A cached confirmed result for the same frequency is tried first and verified again.
++The board locks transmission before reading the seven full CSS words twice. It clears 0x4A/0x4B/0x4C, clears the TX selection in 0x4E and sets the CTCSS2 detector mode (0x3A[4:0] = 0x0008). CTCSS candidates are written directly to 0x4D with the driver's 0x5B threshold for that candidate. On the MD-UV380 family the search is compiled for both the 5 W and 10 W variants when GPS is off; both use the same AT1846S I2C detector and safety guard. After a 150 ms settle a match (0x1C bit 8) must be seen twice 50 ms apart. Pass 1 tests the 50 standard CTCSS tones. On the first match it checks the neighbouring tones, finds the lower and upper edges of the match window with 0.1 Hz candidate steps inside a 30 Hz margin, takes the center, snaps to the nearest standard CTCSS tone and verifies it. A failed verification resumes the scan after that local group; the unverified nearest tone is never reported. A cached confirmed result for the same frequency is tried first and verified again.
+ 
+-If CTCSS finds no tone, the search scans the 104 standard DCS codes in normal and inverted polarity (208 candidates). Each candidate writes 0x4A = 13440 (134.4 Hz bit rate), 0x4D = 0, the bit-reversed 23-bit Golay word to 0x4B/0x4C, the polarity and 23-bit mode to 0x4E bits 8:6, and selects the normal or inverted DCS detector (0x3A[4:0] = 0x0002 or 0x0004). After a 350 ms settle the corresponding flag (0x1C bit 7 normal, bit 6 inverted) must be seen twice 100 ms apart. On a match the same code is installed again and verified once more before it is reported; a mismatch continues with the next code. No tone is applied or saved.
++If CTCSS finds no tone, the search scans the 104 standard DCS codes in normal and inverted polarity (208 candidates). Each candidate writes 0x4A = 13440 (134.4 Hz bit rate), 0x4D = 0, the bit-reversed 23-bit Golay word to 0x4B/0x4C, the polarity and 23-bit mode to 0x4E bits 8:6, and selects the normal or inverted DCS detector (0x3A[4:0] = 0x0002 or 0x0004). After a 250 ms settle the corresponding flag (0x1C bit 7 normal, bit 6 inverted) must be seen twice 50 ms apart. On a match the same code is installed again and verified once more before it is reported; a mismatch continues with the next code. No tone is applied or saved.
+ 
+-The manual panel shows the frequency, current step or DCS candidate, and progress. If the carrier drops, the detector settings are restored and the panel stays in `Waiting signal...` with the saved position; the next carrier restarts the unfinished local check from the saved position. A confirmed result stays until Back even after the carrier drops. A complete manual pass with no tone repeats from the start. While the manual panel is active, only PTT, OK capture and Back are accepted. The automatic search uses the same detector and panel state, starts after 5 s of continuous audible FM, and never pins the frequency or delays the sweep.
++The manual panel shows the frequency, current step or DCS candidate, and progress. If the carrier drops, the detector settings are restored and the panel stays in `Waiting signal...` with the saved position; the next carrier restarts the unfinished local check from the saved position. A confirmed result stays until Back even after the carrier drops. A complete manual pass with no tone repeats from the start. While the manual panel is active, only PTT, OK capture and Back are accepted. The automatic search uses the same detector and panel state, starts after 5 s of continuous audible FM (or checks the passive observer's ID as soon as it appears), and never pins the frequency or delays the sweep.
+ 
+ The board force-writes and reads back every original word before releasing the lock. Unverified restoration inhibits transmission until reset. Back cancels a running search or dismisses a finished one without leaving Spectrum; OK and PTT still capture the frequency.
+ 
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -112,7 +112,7 @@
+ 12/208 D023N`, a confirmed tone/code, `CSS: None` after a complete pass, or `Last <frequency> <tone>` after the
+ signal has gone. If a signal stays audible for 5 seconds, the search starts automatically without interrupting
+ audio or holding the frequency. When the passive decoder has already read a tone or code, the check of that one
+-candidate starts after 1 second, and a long press of 7 tries it first. A full search follows if it does not match. It never filters audio and does not delay the sweep. On other builds, the
++candidate starts as soon as it has read it, and a long press of 7 tries it first. A full search follows if it does not match. It never filters audio and does not delay the sweep. On other builds, the
+ diagnostic row shows `GPIO:77 PCM:+ ERR:0`: GPIO counts transitions in the last complete half second, not
+ decoded Hz; `-` means no samples yet, `.` means collecting, and `L` or `H` means steady low or high. PCM shows
+ `-` for missing audio samples, `0` for quiet or warming up, and `+` for activity. ERR counts input interruptions
