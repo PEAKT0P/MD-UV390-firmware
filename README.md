@@ -3,8 +3,50 @@ This repository contains independent experimental builds and modifications for t
 
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Copyright (c) 2026 lyra XE1POC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (c) 2026 lyra XE1POC -->
 
 # MD-UV390 firmware
+
+A modified firmware for **TYT MD-UV380 / MD-UV390 (5W), Retevis RT3S, and TYT MD-UV390 Plus (10W)**, based on DM32-nxdn-p25, with RadioFoundry improvements and additional features by PEAKT0P.
+
+- **Karina-style Spectrum Analyzer** — live spectrum graph, waterfall, frequency marker, adjustable scan range and resolution, signal threshold, FM monitoring and signal detection.
+- **Spectrum hotkeys** — adjustable frequency step, scan points, dwell time, bandwidth, presets, signal skipping and banning, marker-to-peak positioning, frequency tuning and digital signal identification.
+- **Digital modes:** DMR, P25, NXDN, YSF, D-STAR, M17 and dPMR (RX only). Experimental modes are identified separately.
+- **AUTO digital mode detection** and supported trunking reception features.
+- **No-Fast CTCSS/DCS detection**, FM audio improvements and extended scanning tools.
+
+### Karina-style Spectrum Analyzer
+
+A spectrum analyzer inspired by the Karina firmware for UV-K5(8), featuring a live spectrum graph, waterfall, frequency marker, adjustable scan range, signal threshold and FM monitoring.
+
+**Spectrum Hotkeys**
+
+| Key | Function |
+|---|---|
+| Encoder | Move frequency marker; scroll the range at its edges |
+| Up / Down | Shift scan range by 1/8 (long press: 1/2) |
+| 1 / 7 | Increase / decrease frequency grid step |
+| 2 / 8 | Increase / decrease number of scan points |
+| 3 / 9 | Cycle through frequency range presets |
+| 4 | Adjust tuning dwell time (3 / 5 / 8 / 12 / 20 ms) |
+| 5 | Set scan start and optional end frequency |
+| 6 | Toggle 12.5 / 25 kHz bandwidth |
+| 0 | Toggle signal monitoring (Listen) |
+| * / # | Increase / decrease squelch threshold |
+| OK / PTT | Transfer marker or monitored frequency to VFO |
+| Long OK | Move marker to signal peak |
+| SK1 (hold) | Monitor marker frequency; encoder tunes while held |
+| SK2 | Temporarily skip target band |
+| Long SK2 | Ban target band or marker |
+| Long 0 | Clear all bans and skips |
+| Long 6 | Identify signal / detect digital mode |
+| Long 7 | Open manual CTCSS/DCS search panel |
+| Back | Cancel search, close panel or exit Spectrum |
+
+**Receiver protection:** TX is disabled while Spectrum is active. PTT functions as OK.
+
+---
 
 Port de DM32-nxdn-p25 para el **TYT MD-UV380 / MD-UV390 de 5 W** y el **MD-UV390 Plus de 10 W**. Parte del código de XE1POC y usa los controladores STM32F405, HR_C6000 y AT1846S de RadioFoundry. Conserva los avisos de autoría de los dos proyectos e incorpora la corrección de sintonía del AT1846S de [RadioFoundry #1166](https://github.com/RadioFoundry/RadioFoundry/pull/1166).
 
@@ -26,6 +68,7 @@ Gracias a [PEAKT0P](https://github.com/donttellmeimcute/MD-UV390-firmware/issues
 
 | Modelo | Opción | Nombre de imagen |
 | --- | --- | --- |
+| Retevis RT3S 5W |
 | MD-UV390 de 5 W | `POWER=5w` | `rfoundry-mduv380-uv390-<commit>-<perfil>.bin` |
 | MD-UV390 Plus de 10 W | `POWER=10w` | `rfoundry-mduv380-10w-uv390-<commit>-<perfil>.bin` |
 
