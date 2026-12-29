@@ -1,0 +1,951 @@
+diff --git a/boards/uv380_family/radio_uvf.c b/boards/uv380_family/radio_uvf.c
+index 625a3c5..a941615 100644
+--- a/boards/uv380_family/radio_uvf.c
++++ b/boards/uv380_family/radio_uvf.c
+@@ -934,6 +934,8 @@ static void fm_quiet(uint8_t level)
+ 	fm_quiet_level = level > 3u ? 3u : level;
+ }
+ 
++static bool amp_muted;	// the Spectrum voice filter is judging a signal
++
+ static void speaker_apply(void)
+ {
+ 	bool locked = speaker_lock != NULL && xTaskGetSchedulerState() == taskSCHEDULER_RUNNING;
+@@ -942,7 +944,7 @@ static void speaker_apply(void)
+ 	}
+ 	bool pcm = pcm_wanted;
+ 	bool fm = audio_wanted && !pcm;
+-	bool on = (fm || pcm) && !volume_zero;
++	bool on = ((fm && !amp_muted) || pcm) && !volume_zero;
+ #if CONFIG_AIR && HRC6000_AIR_PROMPT_PCM
+ 	bool draining = stm32_hrc_air_prompt_route(on && pcm, !fm && !volume_zero);
+ 	on = on || draining;
+@@ -981,6 +983,16 @@ static void audio(bool on)
+ 	speaker_apply();
+ }
+ 
++#if CONFIG_SPECTRUM
++static void audio_mute(bool muted)
++{
++	if (amp_muted == muted)
++		return;
++	amp_muted = muted;
++	speaker_apply();
++}
++#endif
++
+ #if CONFIG_DMR
+ // Overrides the fallback in audio_uvf.c (hal_audio_t.speaker_pcm)
+ void uvf_speaker_pcm(bool on)
+@@ -1607,6 +1619,9 @@ const hal_radio_t uvf_radio = {
+ 	.dmr_tx_end = stm32_hrc_dmr_tx_end,
+ 	.status = status,
+ 	.audio = audio,
++#if CONFIG_SPECTRUM
++	.audio_mute = audio_mute,
++#endif
+ 	.volume = volume,
+ 	.fm_quiet = fm_quiet,
+ 	.volume_pcm = true,	// HR_C6000 4:0x37 scales the codec DAC's PCM as well
+diff --git a/core/radio/spec_voice.h b/core/radio/spec_voice.h
+new file mode 100644
+index 0000000..fcb10f5
+--- /dev/null
++++ b/core/radio/spec_voice.h
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Spectrum voice filter: tells speech from buzzers, alarms, data bursts and bare carriers or noise.
++// Input is one (level, zero crossings) pair per 20 ms of FM audio. Pure logic, no hardware.
++#ifndef RADIO_SPEC_VOICE_H
++#define RADIO_SPEC_VOICE_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++#define VF_WINDOW	16u	// 320 ms
++#define VF_MIN		12u	// blocks before the first verdict
++#define VF_SKIP		5u	// 100 ms of retune and squelch transients
++#define VF_NEAR		2	// zero crossings per block counted as the same pitch (50 Hz)
++#define VF_MOD1		17u	// soft / strict: the window's loudest over quietest block, in tenths
++#define VF_MOD2		32u
++#define VF_DL		8u	// a block repeats the one before: level within 1/8, pitch within 2 (strict: 1)
++#define VF_ZLO		12u	// mean zero crossings per 20 ms in speech (300..1000 Hz)
++#define VF_ZHI		40u
++
++typedef struct {
++	uint16_t level[VF_WINDOW];
++	uint8_t zc[VF_WINDOW];
++	uint8_t n, at, skip, hits, since;
++} vf_t;
++
++static inline int vf_dist(int a, int b) { return a > b ? a - b : b - a; }
++
++// The pitch most loud blocks share, among those not yet used. Returns how many, and marks them used
++static inline unsigned vf_cluster(const vf_t *v, uint16_t floor, uint16_t *used)
++{
++	unsigned best = 0;
++	uint16_t take = 0;
++	for (unsigned i = 0; i < v->n; i++) {
++		if (v->level[i] < floor || (*used & (1u << i)))
++			continue;
++		unsigned count = 0;
++		uint16_t set = 0;
++		for (unsigned j = 0; j < v->n; j++) {
++			if (v->level[j] >= floor && !(*used & (1u << j)) && vf_dist(v->zc[i], v->zc[j]) <= VF_NEAR) {
++				count++;
++				set |= (uint16_t)(1u << j);
++			}
++		}
++		if (count > best) {
++			best = count;
++			take = set;
++		}
++	}
++	*used |= take;
++	return best;
++}
++
++// One window. strict asks for deeper syllable modulation
++static inline bool vf_speech(const vf_t *v, bool strict)
++{
++	uint16_t lo = UINT16_MAX, hi = 0;
++	for (unsigned i = 0; i < v->n; i++) {
++		if (v->level[i] < lo) lo = v->level[i];
++		if (v->level[i] > hi) hi = v->level[i];
++	}
++	if (hi < 6u)	// silence: a bare carrier
++		return false;
++	// Speech rises and falls with syllables; noise, carriers and data keep one level
++	if ((uint32_t)hi * 10u < (uint32_t)lo * (strict ? VF_MOD2 : VF_MOD1))
++		return false;
++	uint16_t floor = (uint16_t)(hi / 3u), used = 0;
++	unsigned loud = 0, sum = 0;
++	for (unsigned i = 0; i < v->n; i++) {
++		if (v->level[i] >= floor) {
++			loud++;
++			sum += v->zc[i];
++		}
++	}
++	if (loud < 5u)	// a click
++		return false;
++	if (sum < VF_ZLO * loud || sum > VF_ZHI * loud)	// pitch outside the voice band
++		return false;
++	// A machine repeats itself: tone sequences and slow sirens hold pitch and level from block to block
++	unsigned same = 0, pairs = 0;
++	for (unsigned k = 1; k < v->n; k++) {
++		unsigned i = (v->at + VF_WINDOW - v->n + k) % VF_WINDOW;	// oldest first
++		unsigned p = (i + VF_WINDOW - 1u) % VF_WINDOW;
++		if (v->level[i] < floor || v->level[p] < floor)
++			continue;
++		pairs++;
++		if (vf_dist(v->zc[i], v->zc[p]) <= (strict ? 1 : 2) && (unsigned)vf_dist(v->level[i], v->level[p]) * VF_DL <= v->level[p])
++			same++;
++	}
++	if (pairs && same * 100u > pairs * (strict ? 25u : 32u))
++		return false;
++	// One or two fixed pitches are a buzzer, a beeper or a two-tone siren, however they are keyed
++	unsigned tonal = vf_cluster(v, floor, &used);
++	tonal += vf_cluster(v, floor, &used);
++	return tonal * 8u < loud * 7u;
++}
++
++// mode 1: one speech window opens. mode 2: deeper modulation, in two windows 120 ms or more apart
++static inline bool vf_push(vf_t *v, uint16_t level, uint8_t zc, uint8_t mode)
++{
++	if (v->skip < VF_SKIP) {
++		v->skip++;
++		return false;
++	}
++	v->level[v->at] = level;
++	v->zc[v->at] = zc;
++	v->at = (uint8_t)((v->at + 1u) % VF_WINDOW);
++	if (v->n < VF_WINDOW)
++		v->n++;
++	if (v->since < UINT8_MAX)
++		v->since++;
++	if (v->n < VF_MIN || !vf_speech(v, mode >= 2))
++		return false;
++	if (mode < 2)
++		return true;
++	if (!v->hits || v->since >= 6u) {
++		v->hits++;
++		v->since = 0;
++	}
++	return v->hits >= 2u;
++}
++
++#endif
+diff --git a/core/radio/spectrum.c b/core/radio/spectrum.c
+index f49dadf..877e249 100644
+--- a/core/radio/spectrum.c
++++ b/core/radio/spectrum.c
+@@ -46,6 +46,7 @@ static volatile uint32_t hear_req_hz;
+ static uint32_t hearing_hz;
+ #if CONFIG_SPEC_OBSERVE
+ #include "radio/spec_observe.h"
++#include "radio/spec_voice.h"
+ #endif
+ 
+ typedef struct {
+@@ -284,6 +285,62 @@ void spectrum_hear_stop(void)
+ 	hear_req_hz = 0;
+ }
+ 
++#if CONFIG_SPEC_OBSERVE
++#define VF_PENALTIES	8u
++#define VF_PENALTY_MS	4000u
++#define VF_GIVE_UP_MS	2500u	// soft mode; strict gives up at 2000
++#define VF_NO_PCM_MS	600u	// no audio to judge: open, as without the filter
++#define VF_GONE_MS	200u
++#define VF_TRUST_MS	15000u	// replies on a frequency that just had speech open at once
++static struct {
++	vf_t cls;
++	struct {
++		range_t band;
++		uint32_t hz, since;
++	} no[VF_PENALTIES];
++	uint32_t now, started, trust_hz, trust_ms;
++	uint8_t next;
++	bool preview, got_pcm;
++} vf;
++
++static void vf_mute(bool on)
++{
++	if (board.radio->audio_mute)
++		board.radio->audio_mute(on);
++}
++
++static void vf_forget(void)
++{
++	memset(vf.no, 0, sizeof vf.no);
++	vf.trust_hz = 0;
++	st.rejected_hz = 0;
++}
++
++static bool vf_refused(range_t band)
++{
++	for (unsigned i = 0; cfg.voice && i < VF_PENALTIES; i++)
++		if (vf.no[i].hz && vf.now - vf.no[i].since < VF_PENALTY_MS && overlaps(vf.no[i].band, band, 0))
++			return true;
++	return false;
++}
++
++// A refused signal that has left the air is forgotten: whatever keys up there next is judged afresh
++static void vf_gone(uint32_t hz)
++{
++	for (unsigned i = 0; i < VF_PENALTIES; i++)
++		if (vf.no[i].hz == hz)
++			vf.no[i].hz = 0;
++}
++
++static bool vf_trusted(uint32_t hz)
++{
++	return vf.trust_hz && vf.now - vf.trust_ms < VF_TRUST_MS &&
++		(hz > vf.trust_hz ? hz - vf.trust_hz : vf.trust_hz - hz) <= 6250u;
++}
++#else
++static bool vf_refused(range_t band) { (void)band; return false; }
++#endif
++
+ static bool auto_muted;
+ 
+ static void clear_band(void)
+@@ -322,6 +379,10 @@ static void listen_end(void)
+ 	if (!auto_muted)
+ 		speaker(false);
+ 	auto_muted = false;
++#if CONFIG_SPEC_OBSERVE
++	vf.preview = st.checking_voice = false;
++	vf_mute(false);
++#endif
+ }
+ 
+ static void take_skip(uint32_t now_ms)
+@@ -333,6 +394,9 @@ static void take_skip(uint32_t now_ms)
+ 		clear_skips = false;
+ 		skip_n = 0;
+ 		observed = busy = 0;
++#if CONFIG_SPEC_OBSERVE
++		vf_forget();
++#endif
+ 	}
+ 	taskEXIT_CRITICAL();
+ 	if (!band.lo)
+@@ -379,7 +443,11 @@ static void finish_pass(uint32_t now_ms)
+ static bool open_peak(range_t band, uint16_t peak, int16_t peak_dbm, uint32_t now_ms)
+ {
+ 	taskENTER_CRITICAL();
+-	bool play = seen_seq == pending_seq && !hear_req_hz && !skip_req.lo && !blacklisted(band) && !suppressed(band);
++	bool play = seen_seq == pending_seq && !hear_req_hz && !skip_req.lo && !blacklisted(band) && !suppressed(band) &&
++		!vf_refused(band);
++#if CONFIG_SPEC_OBSERVE
++	bool preview = false;
++#endif
+ 	if (play) {
+ 		playing = band;
+ 		playing_hz = point_hz(peak);
+@@ -390,8 +458,14 @@ static bool open_peak(range_t band, uint16_t peak, int16_t peak_dbm, uint32_t no
+ 		st.last_hz = 0;
+ 		probe_new_signal(now_ms);
+ #endif
++#if CONFIG_SPEC_OBSERVE
++		preview = cfg.voice && board.radio->audio_mute && !vf_trusted(st.listen_hz);
++#endif
+ #if CONFIG_SPEC_CONFIRM
+-		caught = st.listen_hz;
++#if CONFIG_SPEC_OBSERVE
++		if (!preview)
++#endif
++			caught = st.listen_hz;	// the marker jumps only to what is really heard
+ 		gate.opened_ms = now_ms;
+ #endif
+ 		loud_ms = now_ms;
+@@ -399,6 +473,15 @@ static bool open_peak(range_t band, uint16_t peak, int16_t peak_dbm, uint32_t no
+ 	}
+ 	taskEXIT_CRITICAL();
+ 	if (play) {
++#if CONFIG_SPEC_OBSERVE
++		if (preview) {
++			vf.preview = st.checking_voice = true;
++			vf.got_pcm = false;
++			vf.started = now_ms;
++			memset(&vf.cls, 0, sizeof vf.cls);
++			vf_mute(true);	// amplifier off, FM audio still reaches the analyser
++		}
++#endif
+ 		speaker(true);
+ #if CONFIG_SPEC_OBSERVE
+ 		observe(true);
+@@ -416,7 +499,8 @@ static bool near_sq(const radio_status_t *s)
+ static bool start_check(range_t band, uint16_t peak, bool deferred)
+ {
+ 	taskENTER_CRITICAL();
+-	bool ok = seen_seq == pending_seq && !hear_req_hz && !skip_req.lo && !blacklisted(band) && !suppressed(band);
++	bool ok = seen_seq == pending_seq && !hear_req_hz && !skip_req.lo && !blacklisted(band) && !suppressed(band) &&
++		!vf_refused(band);
+ 	if (ok) {
+ 		playing = band;
+ 		playing_hz = point_hz(peak);
+@@ -484,7 +568,7 @@ static bool start_weak(void)
+ 		taskENTER_CRITICAL();
+ 		bool banned = blacklisted(point);
+ 		taskEXIT_CRITICAL();
+-		if (!banned && !suppressed(point)) {
++		if (!banned && !suppressed(point) && !vf_refused(point)) {
+ 			best = (int)i;
+ 			break;
+ 		}
+@@ -528,6 +612,53 @@ static uint32_t advance(uint32_t now_ms)
+ 	return 50;
+ }
+ 
++#if CONFIG_SPEC_OBSERVE
++static void vf_open(uint32_t now_ms)
++{
++	vf.preview = st.checking_voice = false;
++	vf.trust_hz = st.listen_hz;
++	vf.trust_ms = loud_ms = now_ms;
++#if SPEC_RX_SCAN
++	probe_new_signal(now_ms);
++#endif
++	taskENTER_CRITICAL();
++	caught = st.listen_hz;
++	taskEXIT_CRITICAL();
++	vf_mute(false);
++}
++
++// The signal is tuned and its audio runs with the amplifier off
++static uint32_t vf_step(uint32_t now_ms, bool audible)
++{
++	uint16_t level;
++	uint8_t zc;
++	bool speech = false;
++	while (!speech && audio_mux_voice(&level, &zc)) {
++		vf.got_pcm = true;
++		speech = vf_push(&vf.cls, level, zc, cfg.voice);
++	}
++	poll_tones();
++	uint32_t age = now_ms - vf.started;
++	// A CTCSS or DCS code means a person's radio
++	if (speech || st.sub_id || (!vf.got_pcm && age >= VF_NO_PCM_MS)) {
++		vf_open(now_ms);
++		return SPEC_LISTEN_POLL_MS;
++	}
++	bool gone = !audible && now_ms - loud_ms >= VF_GONE_MS;
++	if (!gone && age < (cfg.voice >= 2 ? VF_GIVE_UP_MS - 500u : VF_GIVE_UP_MS))
++		return SPEC_LISTEN_POLL_MS;
++	st.rejected_hz = st.listen_hz;
++	if (!gone) {	// still on the air and not speech: leave it for a while
++		vf.no[vf.next].band = playing;
++		vf.no[vf.next].hz = st.listen_hz;
++		vf.no[vf.next].since = now_ms;
++		vf.next = (uint8_t)((vf.next + 1u) % VF_PENALTIES);
++	}
++	listen_end();
++	return advance(now_ms);
++}
++#endif
++
+ static void restart(void)
+ {
+ #if CONFIG_SPEC_CONFIRM
+@@ -540,6 +671,9 @@ static void restart(void)
+ 	if (st.listen_hz != 0)
+ 		listen_end();
+ 	memset(lvl, SPEC_LVL_NONE, sizeof lvl);
++#if CONFIG_SPEC_OBSERVE
++	vf_forget();
++#endif
+ 	taskENTER_CRITICAL();
+ 	cfg = pending;
+ 	seen_seq = pending_seq;
+@@ -585,6 +719,10 @@ void spectrum_begin(uint32_t now_ms)
+ #endif
+ 	st.running = true;
+ 	speaker(false);
++#if CONFIG_SPEC_OBSERVE
++	vf.preview = st.checking_voice = false;
++	vf_mute(false);
++#endif
+ }
+ 
+ void spectrum_end(void)
+@@ -606,6 +744,10 @@ void spectrum_end(void)
+ 	probe.attempted = false;
+ 	st.manual = st.checking = false;
+ 	st.result = PROBE_IDLE;
++#endif
++#if CONFIG_SPEC_OBSERVE
++	vf.preview = st.checking_voice = false;
++	vf_mute(false);
+ #endif
+ 	st.running = false;
+ 	__atomic_store_n(&receiver_owned, false, __ATOMIC_RELEASE);
+@@ -616,6 +758,9 @@ uint32_t spectrum_run(uint32_t now_ms)
+ {
+ 	if (!st.running)
+ 		return 100;
++#if CONFIG_SPEC_OBSERVE
++	vf.now = now_ms;
++#endif
+ 	take_skip(now_ms);
+ #if SPEC_RX_SCAN
+ 	if (probe.manual_tune) {
+@@ -742,6 +887,22 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		bool stop = suppressed(playing) || blacklisted(playing);
+ 		taskEXIT_CRITICAL();
+ 
++#if CONFIG_SPEC_OBSERVE
++		if (vf.preview) {
++			if (stop) {
++				listen_end();
++				return advance(now_ms);
++			}
++#if SPEC_RX_SCAN
++			if (st.manual)
++				vf_open(now_ms);	// long 7: the user wants this one
++			else
++#endif
++				return vf_step(now_ms, audible);
++		}
++		if (cfg.voice && audible && vf.trust_hz == st.listen_hz)
++			vf.trust_ms = now_ms;
++#endif
+ 		bool pinned = false;
+ 		bool forced = false;
+ #if SPEC_RX_SCAN
+@@ -805,6 +966,10 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 		return SPEC_LISTEN_POLL_MS;
+ 	}
+ 	uint32_t hz = point_hz(pos);
++#if CONFIG_SPEC_OBSERVE
++	if (cfg.voice && rs.rssi_dbm < cfg.sq_dbm - SPEC_HYST_DB && !fm_heard(&rs, false))
++		vf_gone(hz);
++#endif
+ #if CONFIG_SPEC_CONFIRM
+ 	bool candidate = cfg.listen && rs.rssi_dbm < cfg.sq_dbm && rs.noise != 255 &&
+ 		(rs.rssi_dbm >= cfg.sq_dbm - SPEC_HYST_DB || fm_heard(&rs, false));
+diff --git a/core/radio/spectrum.h b/core/radio/spectrum.h
+index fa4a235..65cd9ab 100644
+--- a/core/radio/spectrum.h
++++ b/core/radio/spectrum.h
+@@ -43,6 +43,7 @@ typedef struct {
+ 	bool listen;		// stop and play where a signal passes sq_dbm
+ 	int16_t sq_dbm;		// the listen threshold
+ 	uint16_t hold_ms;	// listen on this long after the signal drops under the threshold
++	uint8_t voice;		// voice filter: 0 off, 1 soft, 2 strict
+ } spec_cfg_t;
+ 
+ #if CONFIG_SPEC_OBSERVE
+@@ -68,6 +69,8 @@ typedef struct {
+ #endif
+ 	int16_t gpio_edges; // -1: no samples, -2: filling, -3/-4: low/high, positive: transitions per 500 ms
+ 	uint8_t pcm, losses; // Zero PCM state releases the diagnostic row.
++	bool checking_voice;	// the voice filter is listening with the speaker off
++	uint32_t rejected_hz;	// last signal it refused, 0 = none
+ #endif
+ 	uint16_t pos;		// the point being read now
+ 	uint32_t listen_hz;	// the frequency played now, 0 = sweeping
+diff --git a/core/ui/ui_spectrum.c b/core/ui/ui_spectrum.c
+index a760b69..afb6342 100644
+--- a/core/ui/ui_spectrum.c
++++ b/core/ui/ui_spectrum.c
+@@ -9,6 +9,7 @@
+ //   5             start then optional end (MHz, * decimal, OK or # accepts; empty OK or Back skips end)
+ //   long 7        CTCSS/DCS search panel on the marker (also with Listen off or no signal); Back cancels/exits
+ //   6             filter 12.5 / 25 kHz    0           listen on / off (stop and play over the threshold)
++//   long #        voice filter: off / V1 soft / V2 strict (speaker opens for speech only)
+ //   * / #         threshold up / down     OK, PTT     to the VFO on the frequency played, else the marker
+ //   long OK       marker to the peak      SK1 (held)  hear the marker's frequency, the knob moving it
+ //   SK2           skip the target band for 30 s and until quiet; long SK2 bans it; long 0 clears bans/skips
+@@ -78,6 +79,12 @@ static uint8_t settle_i = 1, preset_i = N(presets) - 1u;
+ #endif
+ static bool wide = true, listen = true;
+ static int16_t sq_dbm = -100;
++#if CONFIG_SPEC_OBSERVE
++static uint8_t voice_mode;	// 0 off, 1 soft, 2 strict
++static bool egg;		// New Year tree while the switch-on message shows
++#else
++#define voice_mode 0
++#endif
+ #define marker window.cursor
+ static void take(void);
+ #if CONFIG_MONITOR_SCAN
+@@ -148,6 +155,7 @@ static void apply(void)
+ 	spec_cfg_t c = {
+ 		.start_hz = start_hz(), .step_hz = step_hz(), .points = points(), .settle_ms = settle_tab[settle_i],
+ 		.bw = wide ? RADIO_BW_25K : RADIO_BW_12K5, .listen = listen, .sq_dbm = sq_dbm, .hold_ms = 1500,
++		.voice = voice_mode,
+ 	};
+ 	spectrum_set(&c);
+ 	memset(wf, 0, sizeof wf);
+@@ -224,6 +232,7 @@ static int dbm_y(int16_t dbm)
+ #define C_GREEN		RGB565(0, 210, 0)
+ #define C_YELLOW	RGB565(255, 220, 0)
+ #define C_ORANGE	RGB565(255, 120, 0)
++#define C_MAGENTA	RGB565(255, 0, 200)
+ #define C_RED		RGB565(255, 0, 0)
+ #define C_WHITE		RGB565(255, 255, 255)
+ 
+@@ -330,7 +339,19 @@ static void draw_header(void)
+ 		gfx_text(&font_5x8, 106, 0, edge, ui_col.warn);
+ 	}
+ 	const char *tag = ss.listen_hz != 0 ? "RX" : !ss.running ? "--" : listen ? "SQ" : "SCAN";
+-	gfx_text(&font_5x8, W - gfx_text_width(&font_5x8, tag), 0, tag, ss.listen_hz != 0 ? ui_col.rx : ui_col.dim);
++	color_t tc = ss.listen_hz != 0 ? ui_col.rx : ui_col.dim;
++#if CONFIG_SPEC_OBSERVE
++	if (voice_mode && listen && ss.running) {
++		if (ss.checking_voice) {
++			tag = voice_mode == 1 ? "V1?" : "V2?";
++			tc = C_YELLOW;
++		} else if (!ss.listen_hz) {
++			tag = voice_mode == 1 ? "V1" : "V2";
++			tc = C_GREEN;
++		}
++	}
++#endif
++	gfx_text(&font_5x8, W - gfx_text_width(&font_5x8, tag), 0, tag, tc);
+ }
+ 
+ #if SPEC_RX_SCAN
+@@ -433,6 +454,15 @@ static int column_center(int i, int n)
+ 	return (spec_column(i, n) + spec_column_end(i, n)) / 2;
+ }
+ 
++#if CONFIG_SPEC_OBSERVE
++static int voice_column(uint32_t hz)
++{
++	if (hz < start_hz() || hz > spec_end(window))
++		return -1;
++	return (int)((hz - start_hz()) / step_hz());
++}
++#endif
++
+ static void draw_graph(void)
+ {
+ 	uint16_t n = points();
+@@ -452,7 +482,7 @@ static void draw_graph(void)
+ 			 spec_lvl_dbm(level) >= sq_dbm ? C_YELLOW : C_CYAN);
+ 	}
+ 	for (int x = 0; x < W; x += 3)	// the threshold, dashed: red while listening is on
+-		gfx_hline(x, sq_y, x + 2 > W ? W - x : 2, listen ? C_RED : C_GRID);
++		gfx_hline(x, sq_y, x + 2 > W ? W - x : 2, !listen ? C_GRID : voice_mode ? C_GREEN : C_RED);
+ 	uint16_t index = selected();
+ 	int mx = column_center(index, n);
+ 	int height = H_GRAPH;
+@@ -467,6 +497,34 @@ static void draw_graph(void)
+ 		if (j >= 0)
+ 			gfx_vline(column_center(j, n), Y_GRAPH, 5, C_CYAN);
+ 	}
++#endif
++#if CONFIG_SPEC_OBSERVE
++	if (voice_mode && ss.rejected_hz) {	// magenta mark: last signal the filter refused
++		int j = voice_column(ss.rejected_hz);
++		if (j >= 0) {
++			int x = column_center(j, n);
++			gfx_hline(x > 1 ? x - 2 : 0, Y_GRAPH, 5, C_MAGENTA);
++			gfx_hline(x > 0 ? x - 1 : 0, Y_GRAPH + 1, 3, C_MAGENTA);
++			gfx_pixel(x, Y_GRAPH + 2, C_MAGENTA);
++		}
++	}
++	if (egg && ui_st.toast) {	// s Novym godom!
++		int cx = W / 2;
++		gfx_fill(cx - 33, Y_GRAPH + 3, 66, 43, C_BLACK);
++		for (int tier = 0; tier < 3; tier++)
++			for (int row = 0; row < 8; row++)
++				gfx_hline(cx - row - tier * 2, Y_GRAPH + 9 + tier * 6 + row, 2 * (row + tier * 2) + 1, C_GREEN);
++		gfx_fill(cx - 2, Y_GRAPH + 29, 5, 4, C_ORANGE);
++		gfx_fill(cx - 1, Y_GRAPH + 5, 3, 4, C_YELLOW);
++		gfx_pixel(cx - 3, Y_GRAPH + 16, C_RED);
++		gfx_pixel(cx + 4, Y_GRAPH + 21, C_YELLOW);
++		gfx_pixel(cx - 6, Y_GRAPH + 25, C_MAGENTA);
++		gfx_pixel(cx + 8, Y_GRAPH + 27, C_RED);
++		gfx_text(&font_5x8, cx - gfx_text_width(&font_5x8, "HNY 2027!") / 2, Y_GRAPH + 36, "HNY 2027!",
++			 C_CYAN);
++	} else {
++		egg = false;
++	}
+ #endif
+ 	if (ss.running && ss.pos < n) {
+ 		int x = spec_column(ss.pos, n);
+@@ -663,7 +721,14 @@ static void draw_css(void)
+ 	sb_init(&b, buf, sizeof buf);
+ 	gfx_fill(0, Y_CSS, W, 8, ui_col.bg);
+ 	color_t c = ui_col.dim;
+-	if (ss.listen_hz && ss.result == PROBE_RUN) {
++	if (voice_mode && ss.checking_voice) {
++		sb_str(&b, "VOICE? listening...");
++		c = C_YELLOW;
++	} else if (voice_mode && !ss.listen_hz && ss.rejected_hz) {
++		sb_str(&b, "Not voice ");
++		sb_mhz(&b, ss.rejected_hz, 4);
++		c = C_MAGENTA;
++	} else if (ss.listen_hz && ss.result == PROBE_RUN) {
+ 		sb_str(&b, "CSS: ");
+ 		if (ss.checking) {
+ 			sb_str(&b, "Check ");
+@@ -973,6 +1038,17 @@ bool ui_spectrum_key(const input_event_t *ev)
+ 		ui_dirty();
+ 		return true;
+ 	}
++#if CONFIG_SPEC_OBSERVE
++	if (ev->action == ACT_CONTEXT && ev->gesture == GESTURE_LONG) {	// long #: voice filter off / soft / strict
++		voice_mode = (uint8_t)((voice_mode + 1u) % 3u);
++		egg = voice_mode == 1;
++		if (voice_mode)
++			listen = true;
++		ui_toast(voice_mode == 1 ? "V1 soft: S Novym!" : voice_mode == 2 ? "V2 strict voice" : "Voice filter off");
++		apply();
++		return true;
++	}
++#endif
+ 	bool press = ev->gesture == GESTURE_PRESS;
+ 	bool rep = press || ev->gesture == GESTURE_REPEAT;
+ 	switch (ev->action) {
+diff --git a/core/usbaudio/audio_mux.c b/core/usbaudio/audio_mux.c
+index 53f43db..ca21877 100644
+--- a/core/usbaudio/audio_mux.c
++++ b/core/usbaudio/audio_mux.c
+@@ -48,12 +48,66 @@ static struct {
+ } tap;
+ _Static_assert(AUDIO_BLOCK_SAMPLES == 160 && sizeof tap <= 192, "observer budget");
+ 
++// 8 kHz features for the Spectrum voice filter: band-limited level and zero crossings of each 20 ms block
++#define VOICE_RING 8u
++static struct {
++	int32_t dc, lp1, lp2, gate;
++	uint32_t ring[VOICE_RING], wr, rd;
++	int8_t sign;
++} voice;
++
++static void voice_reset(void)
++{
++	voice.dc = voice.lp1 = voice.lp2 = voice.gate = 0;
++	voice.sign = 0;
++}
++
++static void voice_block(const int16_t *pcm)
++{
++	uint32_t sum = 0, zc = 0;
++	for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
++		int32_t x = pcm[i];
++		voice.dc += (x - voice.dc) >> 2;	// high pass near 360 Hz: CTCSS and DCS stay out
++		voice.lp1 += ((x - voice.dc) - voice.lp1) >> 1;
++		voice.lp2 += (voice.lp1 - voice.lp2) >> 1;	// low pass: less FM hiss on weak signals
++		int32_t y = voice.lp2;
++		sum += (uint32_t)(y < 0 ? -y : y);
++		if (y > voice.gate && voice.sign <= 0) {
++			voice.sign = 1;
++			zc++;
++		} else if (y < -voice.gate && voice.sign >= 0) {
++			voice.sign = -1;
++			zc++;
++		}
++	}
++	uint32_t level = sum / AUDIO_BLOCK_SAMPLES;
++	voice.gate = (int32_t)(level >> 2);
++	uint32_t w = voice.wr;
++	if (w - __atomic_load_n(&voice.rd, __ATOMIC_ACQUIRE) >= VOICE_RING)
++		return;
++	voice.ring[w % VOICE_RING] = (level > 0xFFFFu ? 0xFFFFu : level) << 8 | (zc > 255u ? 255u : zc);
++	__atomic_store_n(&voice.wr, w + 1u, __ATOMIC_RELEASE);
++}
++
++bool audio_mux_voice(uint16_t *level, uint8_t *zc)
++{
++	uint32_t r = voice.rd;
++	if (r == __atomic_load_n(&voice.wr, __ATOMIC_ACQUIRE))
++		return false;
++	uint32_t v = voice.ring[r % VOICE_RING];
++	__atomic_store_n(&voice.rd, r + 1u, __ATOMIC_RELEASE);
++	*level = (uint16_t)(v >> 8);
++	*zc = (uint8_t)v;
++	return true;
++}
++
+ void audio_mux_observe(bool on)
+ {
+ 	uint32_t session = __atomic_load_n(&tap.session, __ATOMIC_ACQUIRE);
+ 	if ((session & 1u) != (unsigned)on) {
+ 		__atomic_store_n(&tap.session, session + 1u, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&tap.rd, __atomic_load_n(&tap.wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++		__atomic_store_n(&voice.rd, __atomic_load_n(&voice.wr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+ 	}
+ }
+ 
+@@ -66,6 +120,7 @@ static void observe_block(const int16_t *pcm, uint32_t session)
+ 		memset(tap.prev, 0, sizeof tap.prev);
+ 		if (session == tap.seen)
+ 			__atomic_store_n(&tap.gap, 1, __ATOMIC_RELEASE);
++		voice_reset();
+ 		tap.seen = session;
+ 	}
+ 	__atomic_store_n(&tap.stamp, now, __ATOMIC_RELEASE);
+@@ -75,6 +130,7 @@ static void observe_block(const int16_t *pcm, uint32_t session)
+ 		tap.seen = 0;
+ 		return;
+ 	}
++	voice_block(pcm);
+ 	for (unsigned i = 0; i < 16; i++) {
+ 		for (unsigned n = 0; n < 10; n++) {
+ 			tap.acc[0] += (uint32_t)*pcm++;
+diff --git a/core/usbaudio/audio_mux.h b/core/usbaudio/audio_mux.h
+index 292d0e2..e44cdd4 100644
+--- a/core/usbaudio/audio_mux.h
++++ b/core/usbaudio/audio_mux.h
+@@ -81,6 +81,8 @@ void audio_mux_service(uint32_t now_ms);
+ // Radio task only. Independent 800 Hz copy; -1 means a discontinuity, 0 empty, 1 sample.
+ void audio_mux_observe(bool on);
+ int audio_mux_observation(int16_t *sample);
++// Radio task only, while observing: the next 20 ms block's level and zero crossings
++bool audio_mux_voice(uint16_t *level, uint8_t *zc);
+ #endif
+ 
+ // FM transmit audio for hal_audio_tap_t.fm_tx_inject (the board's interrupt)
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+index ebc1afd..3ee3492 100644
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -58,6 +58,8 @@ typedef struct {
+ 	void (*status)(radio_status_t *st);
+ 	// Speaker path (amp and mute) for received audio
+ 	void (*audio)(bool on);
++	// Amplifier off while audio(true) keeps the FM audio flowing to the analysers. Optional
++	void (*audio_mute)(bool muted);
+ 	// Optional: received audio level 0..100 % (radios whose volume knob is read by the MCU, not wired to the amp)
+ 	void (*volume)(uint8_t percent);
+ 	// With volume: true when that level also scales the PCM speaker path (beeps, DMR voice). False: beeps on the PCM
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 4f923e3..7241638 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -1368,6 +1368,14 @@ observe-test:
+ 		$(CORE)/radio/tones.c $(CORE)/usbaudio/audio_mux.c $(CORE)/usbaudio/pcm_slip.c $(ROOT)/drivers/rf/subaudio/subaudio.c -lm
+ 	./observeTest
+ 
++.PHONY: voice-test
++voice-test:
++	$(CC) $(CFLAGS) -Istubs/spectrum -I$(ROOT)/hal -I$(CORE)/ui -DCONFIG_MONITOR_SCAN=1 \
++		-DCONFIG_APRS_RX=1 -DCONFIG_SUBTONE=1 -DCONFIG_SPECTRUM=1 -DCONFIG_SPEC_CONFIRM=1 -DCONFIG_SPEC_OBSERVE=1 \
++		-o voiceTest voiceTest.c $(CORE)/radio/spectrum.c $(CORE)/ui/fmt.c $(CORE)/ui/i18n.c \
++		$(CORE)/radio/tones.c $(CORE)/usbaudio/audio_mux.c $(CORE)/usbaudio/pcm_slip.c $(ROOT)/drivers/rf/subaudio/subaudio.c -lm
++	./voiceTest
++
+ .PHONY: confirm-test
+ confirm-test:
+ 	$(CC) $(CFLAGS) -Istubs/spectrum -I$(ROOT)/hal -I$(CORE)/ui -DCONFIG_MONITOR_SCAN=1 \
+diff --git a/tests/host/voiceTest.c b/tests/host/voiceTest.c
+new file mode 100644
+index 0000000..5adf78b
+--- /dev/null
++++ b/tests/host/voiceTest.c
+@@ -0,0 +1,169 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Spectrum voice filter end to end: real sweep, UI and audio tap against a fake receiver and amplifier
++#define main listen_regression
++#include "confirmTest.c"
++#undef main
++#include <math.h>
++#include "usbaudio/audio_mux.h"
++
++static audio_block_cb_t callback;
++static bool begin(audio_block_cb_t cb, void *ctx) { callback = cb; return true; }
++static void end(void) { callback = NULL; }
++static const hal_audio_t hw = { .start = begin, .stop = end };
++uint32_t hal_millis(void) { return clock_us / 1000; }
++static bool muted;
++static void mute(bool m) { muted = m; }
++#define HEARD (audible && !muted)
++
++enum { SPEECH, TONE, HISS, NO_PCM };
++static unsigned seed = 7, sample_n;
++static double phase;
++
++static void block(int kind)
++{
++	int16_t in[160], out[160];
++	for (int i = 0; i < 160; i++, sample_n++) {
++		double t = sample_n / 8000.0;
++		seed = seed * 1664525u + 1013904223u;
++		double hiss = ((int)(seed >> 16) - 32768) / 32768.0, x = 0;
++		if (kind == HISS) {
++			x = 3000 * hiss;
++		} else if (kind == TONE) {
++			x = 3000 * sin(2 * M_PI * 1000 * t) + 150 * hiss;
++		} else {	// syllables of changing pitch
++			static const double f[] = { 420, 610, 350, 720, 500, 880, 390 };
++			unsigned syl = (unsigned)(t / 0.17);
++			phase += 2 * M_PI * (f[syl % 7] + 90 * sin(2 * M_PI * 6 * t)) / 8000;
++			double env = 0.08 + pow(fabs(sin(M_PI * t / 0.17)), 2);
++			x = 5000 * env * sin(phase) + 150 * hiss;
++		}
++		in[i] = (int16_t)x;
++	}
++	clock_us += 20000;
++	if (kind != NO_PCM && callback)
++		callback(in, out, NULL);
++	audio_mux_service(hal_millis());
++	spectrum_run(hal_millis());
++}
++
++static uint32_t start(int mode)
++{
++	voice_mode = 0;
++	mock.audio_mute = NULL;
++	uint32_t hz = prepare_peak(false);
++	spectrum_end();
++	quiet();
++	muted = false;
++	mock.audio_mute = mute;
++	voice_mode = (uint8_t)mode;
++	pinned = 0;
++	apply();
++	spectrum_begin(hal_millis());
++	spectrum_run(hal_millis());
++	signal[3] = -100;
++	noise[3] = 10;
++	for (int i = 0; i < 300 && !audible; i++) {
++		clock_us += 3000;
++		spectrum_run(hal_millis());
++	}
++	assert(audible);
++	return hz;
++}
++
++// ms until the speaker is heard, -1: never
++static int hear(int kind, int ms)
++{
++	for (int t = 0; t < ms; t += 20) {
++		block(kind);
++		if (HEARD)
++			return t + 20;
++	}
++	return -1;
++}
++
++int main(void)
++{
++	audio_mux_reset();
++	audio_mux_wrap(&hw);
++
++	uint32_t hz = start(0);
++	assert(HEARD);
++	puts("PASS filter off: opens at once, as before");
++
++	for (int mode = 1; mode <= 2; mode++) {
++		hz = start(mode);
++		assert(muted);
++		ui_spectrum_tick();
++		assert(ss.checking_voice && !pinned);
++		spectrum_draw();
++		int ms = hear(SPEECH, 2000);
++		assert(ms > 0);
++		ui_spectrum_tick();
++		assert(!ss.checking_voice && pinned == hz);
++		printf("PASS V%d speech heard after %d ms, marker pinned\n", mode, ms);
++
++		// The reply on the same frequency opens at once
++		signal[3] = -140;
++		noise[3] = 200;
++		for (int i = 0; i < 150; i++)
++			block(HISS);
++		assert(!audible && !muted);
++		signal[3] = -100;
++		noise[3] = 10;
++		for (int i = 0; i < 100 && !audible; i++)
++			block(SPEECH);
++		assert(HEARD);
++		printf("PASS V%d reply on a trusted frequency opens at once\n", mode);
++
++		hz = start(mode);
++		assert(hear(TONE, 3000) == -1);
++		ui_spectrum_tick();
++		assert(ss.rejected_hz == hz && !ss.listen_hz && !audible && !muted && !pinned);
++		assert(hear(TONE, 1000) == -1 && !audible);
++		spectrum_draw();
++		printf("PASS V%d buzzer stays silent and is left alone\n", mode);
++
++		// It leaves the air: whoever keys up there next is judged afresh
++		signal[3] = -140;
++		noise[3] = 200;
++		for (int i = 0; i < 30; i++)
++			block(HISS);
++		signal[3] = -100;
++		noise[3] = 10;
++		assert(hear(SPEECH, 2500) > 0);
++		printf("PASS V%d speech after the buzzer left is heard\n", mode);
++
++		start(mode);
++		assert(hear(HISS, 3000) == -1);
++		printf("PASS V%d bare noise stays silent\n", mode);
++	}
++
++	start(1);
++	int ms = hear(NO_PCM, 2000);
++	assert(ms >= 500 && ms <= 800);
++	puts("PASS no audio samples: fails open");
++
++	start(1);
++	assert(muted);
++	spectrum_end();
++	assert(!muted && !audible);
++	puts("PASS leaving while checking restores the amplifier");
++
++	voice_mode = 0;
++	prepare_peak(false);
++	key(ACT_CONTEXT, GESTURE_LONG);
++	assert(voice_mode == 1 && egg && sq_dbm == -100);
++	ui_st.toast = "x";
++	spectrum_draw();
++	assert(egg);
++	ui_st.toast = NULL;
++	spectrum_draw();
++	assert(!egg);
++	key(ACT_CONTEXT, GESTURE_LONG);
++	key(ACT_CONTEXT, GESTURE_LONG);
++	assert(voice_mode == 0);
++	key(ACT_CONTEXT, GESTURE_PRESS);
++	assert(sq_dbm == -102);
++	puts("PASS long # cycles off/V1/V2, short # still moves the threshold");
++	return 0;
++}
