@@ -80,7 +80,8 @@ Instala Git, Python 3, GNU Make y Arm GNU Toolchain 15.2.Rel1 (GCC 15.2.1). `pyt
 
 El perfil `clean` desactiva `CONFIG_AIR_RAW`, `CONFIG_BACKLIGHT_TEST`, `CONFIG_DEBUGLINK` y `CONFIG_SATELLITE_TLE`. El perfil `debug` activa DEBUGLINK, AIR_RAW y la página **Settings → Advanced → Backlight tests** para medir el PWM de la retroiluminación; es una imagen de diagnóstico. `--air-raw` compila solo el perfil debug dentro de `dist/air-raw/`.
 
-El programa prepara el código de DM32-nxdn-p25 en el commit `f72c12bdd51845379db373ddcb5a7e7f4395e67c`, conserva su revisión de RadioFoundry y aplica los cambios de este repositorio. `dist/` contiene los binarios, manifiestos, sumas SHA-256, procedencia y avisos de licencia. GitHub Actions publica las imágenes como artefactos de compilación. Carga el manifiesto JSON correspondiente en el [web flasher](https://donttellmeimcute.github.io/dm32-web-cps-flasher/en/index.html); los cuatro perfiles se identifican como **Experimentales**.
+El programa prepara el código de DM32-nxdn-p25 en el commit `f72c12bdd51845379db373ddcb5a7e7f4395e67c`, conserva su revisión de RadioFoundry y aplica los cambios de este repositorio. `dist/` contiene los binarios, manifiestos, sumas SHA-256, procedencia y avisos de licencia. GitHub Actions publica las imágenes como artefactos de compilación. Carga el manifiesto JSON correspondiente en el [web flasher](https://peakt0p.github.io/dm32-web-cps-flasher/en/index.html); los cuatro perfiles se identifican como **Experimentales**.
+
 
 ## Ajustes de audio y pantalla
 
