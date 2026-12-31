@@ -1,0 +1,172 @@
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 585f6e7..34fc9ab 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2597,7 +2597,11 @@ void ui_app_key(const input_event_t *ev)
+ 	// key is the squelch break (#19)
+ #if CONFIG_DMR
+ 	if (ev->action == ACT_MONITOR && ev->gesture == GESTURE_UP && ev->value == 0 &&
+-	    digital_monitor_mode(view->ch.mode) && !view->monitor)
++	    digital_monitor_mode(view->ch.mode) && !view->monitor
++#if CONFIG_SPECTRUM
++	    && stack[sp].scr != SCR_SPECTRUM	// there SK1 hears the marker
++#endif
++	    )
+ 		ui_toast(dmon_text(view->dmr.hear_all_latch));
+ #endif
+ 	if (ev->gesture == GESTURE_LONG && ev->value != 0 && !digital_monitor_mode(view->ch.mode) &&
+diff --git a/core/ui/ui_spectrum.c b/core/ui/ui_spectrum.c
+index 64e58d2..10efe7b 100644
+--- a/core/ui/ui_spectrum.c
++++ b/core/ui/ui_spectrum.c
+@@ -99,6 +99,12 @@ static spec_ids_t ids;
+ static bool resume;		// the sweep goes on when the screen is on top again, after the Frequency Scan
+ #endif
+ static bool hearing;		// SK1 is down: the marker's frequency is being heard
++#if CONFIG_SPEC_CONFIRM
++#define KNOB_HOLD_US	2000000u
++static bool knob_on;		// the knob was just turned: catches play but leave the marker alone
++static uint32_t knob_us;	// the last detent, or SK1 release after it
++static bool knob_missed;	// a catch came meanwhile
++#endif
+ 
+ // This visit
+ static bool held;
+@@ -121,14 +127,33 @@ static bool catch_peak(void)
+ 	uint32_t hz = spectrum_take_catch();
+ 	if (!hz || hz < start_hz() || hz > spec_end(window) || (hz - start_hz()) % step_hz())
+ 		return false;
++	if (knob_on) {
++		knob_missed = true;
++		return true;
++	}
+ 	marker = (uint16_t)((hz - start_hz()) / step_hz());
+ 	pinned = hz;
+ 	return true;
+ }
+ 
++// Ends the knob's hold; a signal still playing then gets the marker back
++static bool knob_expire(void)
++{
++	if (!knob_on || hearing || hal_micros() - knob_us < KNOB_HOLD_US)
++		return false;
++	knob_on = false;
++	uint32_t hz = ss.listen_hz;
++	if (knob_missed && hz >= start_hz() && hz <= spec_end(window) && !((hz - start_hz()) % step_hz())) {
++		marker = (uint16_t)((hz - start_hz()) / step_hz());
++		pinned = hz;
++	}
++	return true;
++}
++
+ static uint16_t selected(void)
+ {
+-	return pinned ? marker : spec_peak(lvl, points(), marker, sq_dbm);
++	// under the knob the marker is exactly where it was turned, not on the nearest peak
++	return pinned || knob_on ? marker : spec_peak(lvl, points(), marker, sq_dbm);
+ }
+ #else
+ static uint16_t selected(void) { return spec_peak(lvl, points(), marker, sq_dbm); }
+@@ -301,6 +326,7 @@ bool ui_spectrum_tick(void)
+ 	spectrum_get(&ss, lvl, points());
+ #if CONFIG_SPEC_CONFIRM
+ 	bool changed = catch_peak();
++	changed |= knob_expire();
+ #if SPEC_RX_SCAN
+ 	changed |= had_rx || ss.manual || last_hz != ss.last_hz;
+ #elif CONFIG_SPEC_OBSERVE
+@@ -511,6 +537,13 @@ static void draw_graph(void)
+ 		height = dbm_y(spec_lvl_dbm(level)) - Y_GRAPH;
+ 	if (height > 0)
+ 		gfx_vline(mx, Y_GRAPH, height, C_WHITE);
++#if CONFIG_SPEC_CONFIRM
++	if (knob_on && ss.listen_hz >= start_hz() && ss.listen_hz != marker_hz()) {
++		uint32_t j = (ss.listen_hz - start_hz()) / step_hz();
++		if (j < n)
++			gfx_vline(column_center((uint16_t)j, n), Y_GRAPH, H_GRAPH, C_ORANGE);
++	}
++#endif
+ #if CONFIG_MONITOR_SCAN
+ 	for (unsigned i = 0; i < N(ids.recent); ++i) {
+ 		int j = spec_id_index(window, ids.recent[i].hz);
+@@ -1013,6 +1046,9 @@ bool ui_spectrum_key(const input_event_t *ev)
+ 			ui_dirty();
+ 		} else if (ev->gesture == GESTURE_UP) {
+ 			hearing = false;
++#if CONFIG_SPEC_CONFIRM
++			knob_us = hal_micros();	// stays put 2 s after listening too
++#endif
+ 			spectrum_hear_stop();
+ 			ui_dirty();
+ 		}
+@@ -1047,8 +1083,12 @@ bool ui_spectrum_key(const input_event_t *ev)
+ 		uint32_t before = start_hz();
+ 		int ticks = ev->value;
+ #if CONFIG_SPEC_CONFIRM
+-		if (ticks)
++		if (ticks) {
+ 			pinned = 0;
++			knob_on = true;
++			knob_missed = false;
++			knob_us = hal_micros();
++		}
+ #endif
+ 		while (ticks) {
+ 			if (spec_turn(&window, ticks > 0, board_band_count(), rx_band))
+@@ -1066,9 +1106,8 @@ bool ui_spectrum_key(const input_event_t *ev)
+ 	if (ev->action == ACT_CONTEXT && ev->gesture == GESTURE_LONG) {	// long #: voice filter off / soft / strict
+ 		voice_mode = (uint8_t)((voice_mode + 1u) % 3u);
+ 		egg = voice_mode == 1;
+-		if (voice_mode)
+-			listen = true;
+-		ui_toast(voice_mode == 1 ? "V1 keep all: HNY!" : voice_mode == 2 ? "V2 fast scan" : "Voice filter off");
++		ui_toast(voice_mode && !listen ? (voice_mode == 1 ? "V1, Listen off" : "V2, Listen off") :
++			 voice_mode == 1 ? "V1 keep all: HNY!" : voice_mode == 2 ? "V2 fast scan" : "Voice filter off");
+ 		apply();
+ 		return true;
+ 	}
+diff --git a/tests/host/confirmTest.c b/tests/host/confirmTest.c
+index e499371..95d4e96 100644
+--- a/tests/host/confirmTest.c
++++ b/tests/host/confirmTest.c
+@@ -422,6 +422,32 @@ static void quick_confirm_test(void)
+ 	puts("PASS Fast confirmation");
+ }
+ 
++// The knob keeps the marker for 2 s while another signal plays
++static void knob_test(void)
++{
++	fast_case(false);
++	ui_spectrum_tick();
++	assert(marker == 5);
++	key(ACT_ENC_STEP, GESTURE_PRESS);	// value set by key(): one detent
++	uint16_t at_knob = marker;
++	assert(at_knob != 5 && selected() == at_knob);
++	ui_spectrum_tick();
++	assert(marker == at_knob);
++	clock_us += 1500000u;
++	key(ACT_MONITOR, GESTURE_DOWN);
++	clock_us += 3000000u;
++	ui_spectrum_tick();
++	assert(knob_on && marker == at_knob);	// held as long as SK1 is down
++	key(ACT_MONITOR, GESTURE_UP);
++	clock_us += 1900000u;
++	ui_spectrum_tick();
++	assert(knob_on && marker == at_knob);
++	clock_us += 200000u;
++	ui_spectrum_tick();
++	assert(!knob_on);
++	puts("PASS Knob holds the marker");
++}
++
+ int main(void)
+ {
+ 	assert(settle_i == 0 && settle_tab[0] == 3);
+@@ -433,6 +459,7 @@ int main(void)
+ 	near_test();
+ 	hold_test();
+ 	quick_confirm_test();
++	knob_test();
+ 	puts("PASS Auto8: gate, near noisy digital, adaptive hold, weak endpoints, skip/ban, marker, ID, graph");
+ 	return 0;
+ }
