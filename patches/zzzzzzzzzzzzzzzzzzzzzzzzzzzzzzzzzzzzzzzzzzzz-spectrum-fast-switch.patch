@@ -1,0 +1,215 @@
+diff --git a/core/radio/spectrum.c b/core/radio/spectrum.c
+index a99fdc5..6d84a48 100644
+--- a/core/radio/spectrum.c
++++ b/core/radio/spectrum.c
+@@ -109,7 +109,7 @@ uint32_t spectrum_take_catch(void)
+ 	return hz;
+ }
+ #endif
+-#define BAND_WAIT_MS SPEC_LISTEN_POLL_MS
++#define BAND_WAIT_MS (cfg.fast ? 8u : SPEC_LISTEN_POLL_MS)	// until the first confirming read
+ 
+ static uint32_t point_hz(uint16_t i)
+ {
+@@ -635,7 +635,7 @@ static uint32_t advance(uint32_t now_ms)
+ 				return BAND_WAIT_MS;
+ #if CONFIG_SPEC_CONFIRM
+ 			if (!first_pass && cfg.listen && start_weak())
+-				return SPEC_LISTEN_POLL_MS;
++				return BAND_WAIT_MS;
+ #endif
+ 			p = 0;
+ 			if (!first_pass)
+@@ -901,9 +901,12 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 				clear_band();
+ 				return advance(now_ms);
+ 			}
++			// fast: 2 hits of 8 reads, 64 ms, which is more than one 60 ms DMR frame
++			uint32_t every = cfg.fast ? 8u : SPEC_LISTEN_POLL_MS;
++			unsigned reads = cfg.fast ? 8u : 3u;
+ 			uint32_t elapsed = hal_micros() - gate.stamp;
+-			if (elapsed < 25000u)
+-				return (25000u - elapsed + 999u) / 1000u;
++			if (elapsed < every * 1000u)
++				return (every * 1000u - elapsed + 999u) / 1000u;
+ 			radio_status_t sample;
+ 			board.radio->status(&sample);
+ 			bool good = gate.need_noise ? fm_heard(&sample, false) : near_sq(&sample);
+@@ -919,12 +922,12 @@ uint32_t spectrum_run(uint32_t now_ms)
+ 				clear_band();
+ 				return advance(now_ms);
+ 			}
+-			if (gate.hits + (3 - gate.reads) < 2) {
++			if (gate.hits + (reads - gate.reads) < 2) {
+ 				clear_band();
+ 				return advance(now_ms);
+ 			}
+ 			gate.stamp = hal_micros();
+-			return SPEC_LISTEN_POLL_MS;
++			return every;
+ 		}
+ 	}
+ #endif
+diff --git a/core/radio/spectrum.h b/core/radio/spectrum.h
+index 3528d29..d79118e 100644
+--- a/core/radio/spectrum.h
++++ b/core/radio/spectrum.h
+@@ -44,6 +44,7 @@ typedef struct {
+ 	int16_t sq_dbm;		// the listen threshold
+ 	uint16_t hold_ms;	// listen on this long after the signal drops under the threshold
+ 	uint8_t voice;		// voice filter: 0 off, 1 cut noisemakers, 2 also leave wordless channels
++	bool fast;		// CONFIG_SPEC_CONFIRM: confirm a catch in 8 ms reads instead of 25 ms
+ } spec_cfg_t;
+ 
+ #if CONFIG_SPEC_OBSERVE
+diff --git a/core/ui/ui_spectrum.c b/core/ui/ui_spectrum.c
+index e0587a1..64e58d2 100644
+--- a/core/ui/ui_spectrum.c
++++ b/core/ui/ui_spectrum.c
+@@ -9,6 +9,7 @@
+ //   5             start then optional end (MHz, * decimal, OK or # accepts; empty OK or Back skips end)
+ //   long 7        CTCSS/DCS search panel on the marker (also with Listen off or no signal); Back cancels/exits
+ //   6             filter 12.5 / 25 kHz    0           listen on / off (stop and play over the threshold)
++//   long 4        Fast: quick confirmation and a running arrow (off at power on)
+ //   long #        voice filter: off / V1 cuts noisemakers / V2 also leaves wordless channels
+ //   * / #         threshold up / down     OK, PTT     to the VFO on the frequency played, else the marker
+ //   long OK       marker to the peak      SK1 (held)  hear the marker's frequency, the knob moving it
+@@ -28,6 +29,7 @@
+ #include "gfx.h"
+ #include "font.h"
+ #include "radio/spectrum.h"
++#include "hal_time.h"
+ #if CONFIG_SPEC_OBSERVE
+ #include "radio/tones.h"
+ #endif
+@@ -78,6 +80,11 @@ static uint32_t pinned;
+ static uint8_t settle_i = 1, preset_i = N(presets) - 1u;
+ #endif
+ static bool wide = true, listen = true;
++#if CONFIG_SPEC_CONFIRM
++static bool fast_mode;		// long 4: quick confirmation and a running arrow; off = as before
++static uint16_t pos_seen;
++static uint32_t live_us;
++#endif
+ static int16_t sq_dbm = -100;
+ #if CONFIG_SPEC_OBSERVE
+ static uint8_t voice_mode;	// 0 off, 1 keep all, 2 fast scan
+@@ -156,6 +163,9 @@ static void apply(void)
+ 		.start_hz = start_hz(), .step_hz = step_hz(), .points = points(), .settle_ms = settle_tab[settle_i],
+ 		.bw = wide ? RADIO_BW_25K : RADIO_BW_12K5, .listen = listen, .sq_dbm = sq_dbm, .hold_ms = 1500,
+ 		.voice = voice_mode,
++#if CONFIG_SPEC_CONFIRM
++		.fast = fast_mode,
++#endif
+ 	};
+ 	spectrum_set(&c);
+ 	memset(wf, 0, sizeof wf);
+@@ -307,6 +317,12 @@ bool ui_spectrum_tick(void)
+ 		return true;
+ 	}
+ #if CONFIG_SPEC_CONFIRM
++	// at most 10 redraws a second inside a pass
++	if (fast_mode && ss.pos != pos_seen && hal_micros() - live_us >= 100000u) {
++		pos_seen = ss.pos;
++		live_us = hal_micros();
++		changed = true;
++	}
+ 	return changed || ss.listen_hz != 0;
+ #else
+ 	return ss.listen_hz != 0;
+@@ -442,6 +458,10 @@ static void draw_info(void)
+ 	sb_chr(&b, ' ');
+ 	sb_u32(&b, settle_tab[settle_i], 1);
+ 	sb_str(&b, "ms");
++#if CONFIG_SPEC_CONFIRM
++	if (fast_mode)
++		sb_chr(&b, 'F');
++#endif
+ 	if (spectrum_blacklist_count() != 0) {
+ 		sb_str(&b, " B");
+ 		sb_u32(&b, spectrum_blacklist_count(), 1);
+@@ -529,6 +549,10 @@ static void draw_graph(void)
+ 	if (ss.running && ss.pos < n) {
+ 		int x = spec_column(ss.pos, n);
+ 		gfx_hline(x, Y_GRAPH + H_GRAPH - 1, spec_column_end(ss.pos, n) - x, C_ORANGE);
++#if CONFIG_SPEC_CONFIRM
++		for (int r = 0; fast_mode && r < 4; r++)	// the running arrow
++			gfx_hline(x > r ? x - r : 0, Y_GRAPH + H_GRAPH - 5 + r, 2 * r + 1, C_ORANGE);
++#endif
+ 	}
+ }
+ 
+@@ -1125,6 +1149,14 @@ bool ui_spectrum_key(const input_event_t *ev)
+ 		ui_dirty();
+ 		return true;
+ 	}
++#if CONFIG_SPEC_CONFIRM
++	if (ev->gesture == GESTURE_LONG && ev->action == ACT_DIGIT_4) {
++		fast_mode = !fast_mode;
++		ui_toast(fast_mode ? "Fast on" : "Fast off");
++		apply();
++		return true;
++	}
++#endif
+ 	if (!press || ev->action < ACT_DIGIT_0 || ev->action > ACT_DIGIT_9)
+ 		return false;
+ 	switch (ev->action - ACT_DIGIT_0) {
+diff --git a/tests/host/confirmTest.c b/tests/host/confirmTest.c
+index 3f686f2..e499371 100644
+--- a/tests/host/confirmTest.c
++++ b/tests/host/confirmTest.c
+@@ -382,6 +382,46 @@ static void hold_test(void)
+ 	}
+ }
+ 
++static bool found_ok(uint32_t slow, uint32_t quick) { return quick + 25 <= slow; }
++// Long 4: the same capture rules, only the two confirming reads come sooner
++static uint32_t fast_case(bool on)
++{
++	spectrum_leave();
++	spectrum_end();
++	spectrum_blacklist_clear();
++	quiet();
++	invalid = false;
++	wide = listen = true;
++	settle_i = 0;
++	window = (spec_window_t){ .count = 16, .step = 4, .start = 433762500 };
++	spectrum_enter();
++	if (fast_mode != on)
++		key(ACT_DIGIT_4, GESTURE_LONG);
++	spectrum_begin(0);
++	assert(fast_mode == on);
++	clock_us = 100000;
++	signal[5] = -80;
++	uint32_t from = clock_us, found = 0;	// from the first read of the signal's point
++	while (!audible && clock_us - from < 1000000u) {
++		uint32_t wait = spectrum_run(clock_us / 1000);
++		if (!found && current == window.start + 5 * step_hz())
++			found = clock_us;
++		clock_us += (wait ? wait : 1) * 1000u;
++	}
++	from = found;
++	assert(audible && current == window.start + 5 * step_hz());
++	return (clock_us - from) / 1000u;
++}
++static void quick_confirm_test(void)
++{
++	uint32_t slow = fast_case(false), quick = fast_case(true);
++	printf("catch: %u ms as before, %u ms fast\n", (unsigned)slow, (unsigned)quick);
++	fflush(stdout);
++	assert(found_ok(slow, quick));
++	fast_case(false);
++	puts("PASS Fast confirmation");
++}
++
+ int main(void)
+ {
+ 	assert(settle_i == 0 && settle_tab[0] == 3);
+@@ -392,6 +432,7 @@ int main(void)
+ 	gate_test();
+ 	near_test();
+ 	hold_test();
++	quick_confirm_test();
+ 	puts("PASS Auto8: gate, near noisy digital, adaptive hold, weak endpoints, skip/ban, marker, ID, graph");
+ 	return 0;
+ }
