@@ -1,0 +1,12 @@
+--- a/tests/host/satelliteTleTest.py
++++ b/tests/host/satelliteTleTest.py
+@@ -227,7 +227,8 @@
+     except tle.SatelliteTleError:
+         check(True, "malformed epoch rejected")
+     stale_record = make_record(12345, day=1)
+-    stale = tle.validate_record(stale_record)
++    # Judge it 60 days from now: 1 January is not old yet in the first weeks of a year
++    stale = tle.validate_record(stale_record, now=dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=60))
+     check(stale["stale"], "old TLE is reported stale")
+     try:
+         tle.validate_record(record, max_age_days=0)
