@@ -7,6 +7,7 @@ This repository contains independent experimental builds and modifications for t
 <!-- Copyright (c) 2026 lyra XE1POC -->
 
 # MD-UV390 firmware
+INFO https://peakt0p.github.io/
 
 A modified firmware for **TYT MD-UV380 / MD-UV390 (5W), Retevis RT3S, and TYT MD-UV390 Plus (10W)**, based on DM32-nxdn-p25, with RadioFoundry improvements and additional features by PEAKT0P.
 
