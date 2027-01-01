@@ -96,9 +96,15 @@ Open it from `Tools → Spectrum` or with a long press of `5`.
 | SK2 | Temporarily skip target band |
 | Long SK2 | Ban target band or marker |
 | Long 0 | Clear all bans and skips |
+| Long # | Voice filter: V1 (keep all) → V2 (fast scan) → off |
+| Long 4 | Turbo (shown as “Fast on”): quicker signal confirmation |
 | Long 6 | Identify signal / detect digital mode |
 | Long 7 | Open manual CTCSS/DCS search |
 | Back | Cancel search, close panel or exit Spectrum |
+
+- **V1** cuts buzzers, alarms, tones and data bursts.
+- **V2** does everything V1 does and also leaves an open channel after 2.5 s without speech.
+- **Turbo** confirms a caught signal faster. It is off after power-up.
 
 **Receiver protection:** Transmission is disabled while Spectrum is active. PTT operates as OK.
 
@@ -151,6 +157,7 @@ Available under:
 - Morse code practice through the speaker.
 - RF envelope-based Morse reception (RSSI).
 - FM Morse transmission with an on/off keyed carrier and audio tone (keyed F2A).
+- Improved VFO handling: when opened in a digital or AM mode, Morse temporarily switches the VFO to FM and restores the previous mode on exit.
 
 Both radios should use the same frequency and WPM setting. The receiver decodes the keyed carrier, not an audio tone inside a continuous FM signal.
 
@@ -382,7 +389,7 @@ GitHub Actions provides automated build validation and publishes build artifacts
 
 **Web Flasher:**
 
-https://peakt0p.github.io/dm32-web-cps-flasher/en/index.html
+https://peakt0p.github.io/dm32-web-cps-flasher/flash/
 
 The firmware images do not include proprietary codec data. The flasher may ask for the original stock firmware file for your radio.
 
@@ -401,8 +408,8 @@ The firmware is part of the wider PEAKT0P radio development project.
 | [PEAKT0P Project Hub](https://peakt0p.github.io/) | Main project website and documentation |
 | [Firmware Repository](https://github.com/PEAKT0P/MD-UV390-firmware) | Firmware source and patches |
 | [GitHub Releases](https://github.com/PEAKT0P/MD-UV390-firmware/releases) | Published firmware builds |
-| [Web Flasher](https://peakt0p.github.io/dm32-web-cps-flasher/en/index.html) | Browser-based firmware installation |
-| [Web CPS](https://peakt0p.github.io/dm32-web-cps-flasher/) | Codeplug editing tools |
+| [Web Flasher](https://peakt0p.github.io/dm32-web-cps-flasher/flash/) | Browser-based firmware installation |
+| [Web CPS](https://peakt0p.github.io/dm32-web-cps-flasher/codeplug/) | Codeplug editing tools |
 
 The project website also provides a browser-based Spectrum demonstration. This is a simulation and does not represent live radio reception.
 
