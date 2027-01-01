@@ -1,0 +1,224 @@
+diff --git a/boards/uv380_family/radio_uvf.c b/boards/uv380_family/radio_uvf.c
+index a941615..8a4ce82 100644
+--- a/boards/uv380_family/radio_uvf.c
++++ b/boards/uv380_family/radio_uvf.c
+@@ -80,6 +80,8 @@ static struct {
+ 	uint32_t bus_clears;	// times the AT1846S held SDA and was clocked free (i2c_bus_clear)
+ 	uvf_radio_diag_t diag;
+ 	radio_status_t last_status;	// returned without bus traffic while DMR transmits
++	uint32_t fm_drive;		// APC drive of the running FM transmission, for tx_carrier_key
++	bool fm_uhf;
+ 	uint16_t tone_hz;		// FM TX tone in place of the microphone (tx_tone), 0 = none
+ 	uint16_t saved_59, saved_79;	// AT1846S tone deviation and tone select before the tone
+ 	uint16_t saved_3a, saved_7a;	// AT1846S voice source (0x3A bits 14:12) and single tone enable before the tone
+@@ -1344,6 +1346,8 @@ static bool tx(uint32_t hz, radio_bw_t bw, uint8_t power, const subtone_t *tx_to
+ 	PIN_WRITE(PIN_PA_EN1, true);
+ 	PIN_WRITE(PIN_PA_BAND, uhf);
+ 	PIN_WRITE(PIN_PA_EN2, true);
++	r.fm_drive = drive;
++	r.fm_uhf = uhf;
+ 	r.tx_on = true;
+ 	return true;
+ }
+@@ -1531,6 +1535,26 @@ static bool tx_tone_key(bool down)
+ 	return true;
+ }
+ 
++// Morse on/off keying: gate the PA only. The AT1846S stays in FM TX on frequency, so there is no relock between
++// elements. PA_BAND keeps its level. Same enable order as tx()
++static bool tx_carrier_key(bool down)
++{
++	if (monitor_tx_blocked() || !r.tx_on || r.mode != RADIO_MODE_FM) {
++		return false;
++	}
++	if (down) {
++		apc_set(r.fm_drive);
++		PIN_WRITE(PIN_PA_EN1, true);
++		PIN_WRITE(PIN_PA_BAND, r.fm_uhf);
++		PIN_WRITE(PIN_PA_EN2, true);
++	} else {
++		PIN_WRITE(PIN_PA_EN2, false);
++		PIN_WRITE(PIN_PA_EN1, false);
++		apc_set(0);
++	}
++	return true;
++}
++
+ #if CONFIG_APRS_AFSK
+ // APRS AFSK (afsk_uvf.c, docs/spec/aprs.md 5.2): the FM TX tone generator as for tx_tone, at hz with the deviation
+ // from level (50 = the tone deviation tx_tone uses), then the TIM6 interrupt retunes tone1 (reg 0x35) every symbol
+@@ -1628,6 +1652,7 @@ const hal_radio_t uvf_radio = {
+ 	.tx_tone = tx_tone,
+ 	.tx_tail = tx_tail,
+ 	.tx_tone_key = tx_tone_key,
++	.tx_carrier_key = tx_carrier_key,
+ 	.rx_sleep_dmr = true,
+ #if CONFIG_DTMF
+ 	.tx_dtmf = tx_dtmf,
+diff --git a/boards/uv380_family/tests/radioToolsTest.c b/boards/uv380_family/tests/radioToolsTest.c
+index 22bbd36..83be614 100644
+--- a/boards/uv380_family/tests/radioToolsTest.c
++++ b/boards/uv380_family/tests/radioToolsTest.c
+@@ -145,8 +145,15 @@ static void test_morse_transport(void)
+ 	CHECK((rf_regs[0][0x59] & 0xFFC0u) == 0 && (modem_regs[4][0xE0] & 0x40u) == 0);
+ 	CHECK(uvf_radio.tx_tone_key(true));
+ 	CHECK((rf_regs[0][0x59] & 0xFFC0u) != 0 && (modem_regs[4][0xE0] & 0x40u) == 0);
++	// Carrier keying: PA off in the gaps, back at the same drive for the marks, the transmission stays open
++	uint32_t drive = dac_value;
++	CHECK(uvf_radio.tx_carrier_key(false));
++	CHECK(!PIN_READ(PIN_PA_EN1) && !PIN_READ(PIN_PA_EN2) && dac_value == 0 && r.tx_on);
++	CHECK(uvf_radio.tx_carrier_key(true));
++	CHECK(PIN_READ(PIN_PA_EN1) && PIN_READ(PIN_PA_EN2) && dac_value == drive);
+ 	mic_live_while_keyed = 0;
+ 	uvf_radio.tx_off();
++	CHECK(!uvf_radio.tx_carrier_key(true) && pa_is_off());
+ 	CHECK(pa_is_off() && r.tone_hz == 0 && !r.tx_on && mic_live_while_keyed == 0);
+ 	CHECK(!uvf_radio.tx_tone_key(true));
+ }
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index fe4fe0d..0b684a6 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -10597,13 +10597,22 @@ static bool cw_tool_in_use(const radio_sm_t *sm)
+ 	return sm->view.cw.active || sm->view.cw.preview || sm->view.cw.key_armed || sm->view.cw.rf_tx;
+ }
+ 
++// Keyed F2A: the tone during marks, the carrier off in the gaps (the receiving side decodes the RSSI envelope).
++// Never falls back to a live microphone.
++static bool cw_rf_keying(bool down)
++{
++	// Tone first on key down, carrier first on key up: the carrier never goes out with stale modulation
++	if (down)
++		return board.radio->tx_tone_key(true) && board.radio->tx_carrier_key(true);
++	return board.radio->tx_carrier_key(false) && board.radio->tx_tone_key(false);
++}
+ static void cw_rf_stop(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	if (!sm->view.cw.rf_tx)
+ 		return;
+ 	// Never switch back to the live microphone while a carrier is up.
+ 	if (sm->view.state == RS_TX) {
+-		(void)board.radio->tx_tone_key(false);
++		(void)cw_rf_keying(false);
+ 		fm_tx_end(sm, false, now_ms);
+ 	}
+ 	sm->view.cw.rf_tx = false;
+@@ -10671,8 +10680,6 @@ void radio_sm_cw_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t co
+ 	changed(sm);
+ }
+ 
+-// F2A: use the existing FM tone generator, with silent carrier in gaps.
+-// This is not A1A and must never fall back to a live microphone.
+ static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t now_ms)
+ {
+ 	static const subtone_t none = { TONE_NONE, 0 };
+@@ -10681,6 +10688,7 @@ static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t
+ 	if (!cw_tool_available(sm) || sm->view.cw.preview || sm->cw_audio_guard || sm->power_off_req ||
+ 	    voice_streaming() || beep_morse_busy() || permit_busy() ||
+ 	    board.radio->tx_tone == NULL || board.radio->tx_tone_key == NULL ||
++	    board.radio->tx_carrier_key == NULL ||
+ 	    text == NULL || len == 0 || len > MORSE_TEXT_MAX || morse_units(text, len) == 0 ||
+ 	    reason != TXDENY_NONE) {
+ 		sm->view.cw.refused = true;
+@@ -10708,7 +10716,7 @@ static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t
+ 	const channel_t *ch = &sm->view.ch;
+ 	if (!key_tx(sm, ch->tx_hz, (radio_bw_t)ch->bw, sm->view.power, &none) ||
+ 	    !board.radio->tx_tone(sm->view.cw.pitch_hz) ||
+-	    !board.radio->tx_tone_key(false)) {
++	    !cw_rf_keying(false)) {
+ 		cw_rf_stop(sm, now_ms);
+ 		sm->view.cw.tx_deny = board_refusal();
+ 		sm->view.cw.refused = true;
+@@ -10857,7 +10865,7 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		}
+ 		bool key = morse_poll(&sm->cw_rf, now_ms);
+ 		if (key != sm->cw_rf_key) {
+-			if (!board.radio->tx_tone_key(key)) {
++			if (!cw_rf_keying(key)) {
+ 				cw_rf_stop(sm, now_ms);
+ 				sm->view.cw.refused = true;
+ 				changed(sm);
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+index 3ee3492..f14e7b1 100644
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -77,6 +77,9 @@ typedef struct {
+ 	// CW ID): false = a silent carrier, true = the tone again. Only while a tone set with tx_tone runs. Without it the
+ 	// core keys with tx_tone(hz) / tx_tone(0), which lets the microphone through in the gaps
+ 	bool (*tx_tone_key)(bool down);
++	// Optional: key the FM carrier itself (on/off keying) during tx(). The synthesizer stays locked, only the PA is
++	// gated, so a receiver that decodes Morse from RSSI sees the marks and gaps. false = not in FM TX
++	bool (*tx_carrier_key)(bool down);
+ 	// Optional, with tx_tone: the tone being sent is also heard on the speaker (the modem's sidetone) while on is true.
+ 	// The core turns it on with the FM start tone on air, off when that tone ends or the transmission does. A board
+ 	// without it plays the start tone's speaker copy with the beep engine
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 4b9a004..60eea55 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -154,6 +154,8 @@ static struct {
+ 	uint32_t edge_ms;
+ } tone;
+ static uint32_t now;
++static bool carrier_on;	// tx_carrier_key
++static bool r_tx_carrier_key(bool down) { if (!hw.keyed) return false; carrier_on = down; return true; }
+ static bool r_tx_tone(uint16_t hz) { tone.hz = hz; if (hz == 0) tone.down = false; return true; }
+ static bool r_tx_tone_key(bool down)
+ {
+@@ -179,7 +181,7 @@ static int16_t ref_trim_ppb = 1;	// ref_trim: the last trim (1: never called)
+ static bool r_ref_trim(int16_t ppb) { ref_trim_ppb = ppb; return true; }
+ static hal_radio_t fake_radio = { .init = r_init, .set_mode = r_set_mode, .rx = r_rx, .tx = r_tx, .tx_off = r_tx_off,
+ 					.status = r_status, .audio = r_audio, .tx_tone = r_tx_tone,
+-					.tx_tone_key = r_tx_tone_key, .tx_dtmf = r_tx_dtmf, .ref_trim = r_ref_trim
++					.tx_tone_key = r_tx_tone_key, .tx_carrier_key = r_tx_carrier_key, .tx_dtmf = r_tx_dtmf, .ref_trim = r_ref_trim
+ #if CONFIG_MONITOR_SCAN
+ 					, .monitor_rx_only = r_monitor_rx_only
+ #if CONFIG_SPECTRUM
+@@ -14101,6 +14103,39 @@ static void test_cw_rssi_edges(void)
+ 	CHECK(!cw_rx_evidence(&rx));
+ }
+ 
++// Two radios: what one sends with Morse, the other one's RSSI decoder must read back
++static void test_cw_over_the_air(void)
++{
++	// mark level, gap level
++	static const int16_t air[][2] = { { -95, -125 }, { -50, -125 } };
++	static const uint8_t speeds[] = { 10, 15, 20 };
++	setup_codeplug();
++	start();
++	sm.set.talk_permit = false;
++	for (unsigned a = 0; a < 2; a++) {
++		for (unsigned s = 0; s < sizeof speeds; s++) {
++			struct cw_rx rx;
++			char got[32];
++			unsigned n = 0;
++			CHECK(cw_rx_init(&rx, speeds[s], -105));
++			for (unsigned t = 0; t < 30; t++)
++				(void)cw_rx_sample(&rx, now - 300u + t * 10u, air[a][1], true);
++			radio_sm_cw_send_text(&sm, "CQ CQ 73", 8, cw_control_arg(speeds[s], 650, CW_SEND_TEXT), now);
++			CHECK(sm.view.cw.rf_tx);
++			for (unsigned t = 0; t < 3000 && n < sizeof got - 1; t++) {
++				run(10);
++				char c = cw_rx_sample(&rx, now, hw.keyed && carrier_on ? air[a][0] : air[a][1], true);
++				if (c != 0)
++					got[n++] = c;
++			}
++			got[n] = '\0';
++			printf("cw air %d/%d dBm %u wpm: \"%s\"\n", air[a][0], air[a][1], speeds[s], got);
++			CHECK(!sm.view.cw.rf_tx && !hw.keyed);
++			CHECK(strstr(got, "CQ CQ 73") != NULL);
++		}
++	}
++}
++
+ static void test_cw_tool(void)
+ {
+ 	static const uint8_t speeds[] = { 5, 20, 40 };
+@@ -14301,6 +14336,7 @@ int main(int argc, char **argv)
+ {
+ #if CONFIG_CW
+ 	test_cw_rssi_edges();
++	test_cw_over_the_air();
+ 	test_cw_tool();
+ 	test_cw_rf();
+ #endif
