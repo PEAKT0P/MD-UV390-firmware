@@ -154,14 +154,22 @@ Available under:
 
 `Tools → Morse`
 
-- Morse code practice through the speaker.
-- RF envelope-based Morse reception (RSSI).
-- FM Morse transmission with an on/off keyed carrier and audio tone (keyed F2A).
-- Improved VFO handling: when opened in a digital or AM mode, Morse temporarily switches the VFO to FM and restores the previous mode on exit.
+| Menu item | Function |
+|---|---|
+| Decode Morse | Start / stop RF envelope (RSSI) Morse reception |
+| Decoded text | Shows the received characters |
+| Speed | 5–40 WPM (15 by default) |
+| Sidetone | Tone pitch, 400–1000 Hz in 25 Hz steps (650 Hz by default) |
+| Practice key | Hold Monitor to key a local tone through the speaker |
+| Play CQ / callsign / 73 / message | Local practice playback, nothing is transmitted |
+| Send CQ / callsign / 73 / message (FM) | Transmit over FM with an on/off keyed carrier and audio tone (keyed F2A) |
 
-Both radios should use the same frequency and WPM setting. The receiver decodes the keyed carrier, not an audio tone inside a continuous FM signal.
-
-During Morse transmission, microphone audio is muted and existing TX frequency, calibration and safety restrictions remain active.
+- Custom messages of your own can be played locally or sent over the air.
+- When opened from a VFO in a digital mode, Morse temporarily switches it to FM and restores the previous mode on exit.
+- Both radios should use the same frequency and WPM setting.
+- The receiver decodes the keyed carrier, not an audio tone inside a continuous FM signal.
+- Leaving the Morse menu stops reception and transmission.
+- During transmission the microphone is muted, and TX frequency, calibration and safety restrictions remain active.
 
 ---
 
