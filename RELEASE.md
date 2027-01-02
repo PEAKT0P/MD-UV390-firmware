@@ -1,11 +1,18 @@
-# PEAKT0P RadioFoundry 2027.01.1 — FM RX Quiet Update
+# PEAKT0P RadioFoundry 2027.01.2 — Messaging Update
 
 Independent firmware development by PEAKT0P.
 
 ### Changes
-- **FM RX Quiet reworked:** it now controls the AT1846S receiver audio gain, separately from the volume knob.
-- Off keeps the stock level; Quiet 1 / 2 / 3 are progressively quieter.
-- Also works in the Spectrum Analyzer when squelch opens.
+- **DMR:** new **Messages → New DMR message** entry, sends to the current PTT target (talkgroup or radio ID).
+- **APRS:** sending with an empty “To callsign” now shows a hint instead of “Couldn't send”.
+- **M17 text messages (experimental):** send and receive SMS on M17 channels via **Messages → New M17 message**.
+
+### M17 messaging notes
+- A callsign must be set. Messages go to the channel destination (ALL by default).
+- No delivery confirmation.
+- Not sent on encrypted channels.
+- Up to 143 bytes of UTF-8 text.
+- Packet frames are checked against libm17; not yet tested on air.
 
 ### Which file to flash
 - `rfoundry-mduv380-uv390-…-clean.bin` — 5W models
