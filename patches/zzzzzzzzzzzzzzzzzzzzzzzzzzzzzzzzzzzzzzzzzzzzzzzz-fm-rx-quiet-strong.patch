@@ -1,0 +1,454 @@
+diff --git a/boards/uv380_family/radio_uvf.c b/boards/uv380_family/radio_uvf.c
+index 8a4ce82..7ad22ef 100644
+--- a/boards/uv380_family/radio_uvf.c
++++ b/boards/uv380_family/radio_uvf.c
+@@ -856,79 +856,23 @@ static void pcm_codec_on(void)
+ }
+ 
+ // --- FM RX Quiet (radio-features.md) ---
+-// The analog FM audio has no samples in the MCU: the only level control in its path is the HR_C6000 RX gain (4:0x37), the
+-// knob's. FM RX Quiet takes a few dB more off it, and only while the analog FM is what plays (the core asks for it on an
+-// analog FM channel, never in transmit or a digital mode). At any other time the gain is the knob's own, so the PCM
+-// path (beeps, voice prompts, digital voice) is as before. Nor while APRS receive reads the audio copy, which the same
+-// gain scales: that gets the knob's level, as it always did
++// Lowers the AT1846S AF gain (0x44) while analog FM is heard, the Spectrum included. The volume knob (HR_C6000 4:0x37)
++// is not touched. Full gain while APRS receive reads the audio and while the Spectrum voice filter judges with the amp
++// off. DMR needs its own 0x44, so only FM mode is written. Radio task only (I2C3)
+ static volatile uint8_t fm_quiet_level;	// 0-3, from the core (hal_radio_t.fm_quiet)
+-static int8_t knob_db;			// what volume() last wrote, before the reduction
+-static bool knob_known;
+-static uint8_t quiet_now;		// the reduction in force, dB
+-static bool fm_on;			// the FM feed-through, as speaker_apply last set it
+-static int16_t gain_sent = INT16_MAX;	// the gain last written (a value no gain has: unknown)
+-
+-static bool aprs_reads_copy(void)
+-{
+-#if CONFIG_APRS_RX
+-	return audio_mux_aprs_rx_active();
+-#else
+-	return false;
+-#endif
+-}
+-
+-// The reduction the FM audio should have now
+-static uint8_t quiet_goal(bool fm)
+-{
+-	return fm && !aprs_reads_copy() ? uvf_fm_quiet_db(fm_quiet_level) : 0u;
+-}
++static bool amp_muted;	// the Spectrum voice filter is judging a signal
+ 
+-// The knob's gain less the reduction in force, written when it changed or when force says the knob has just spoken
+-// (speaker_lock held)
+-static void gain_write(bool force)
++static void quiet_apply(void)
+ {
+-	if (!knob_known) {
++	if (r.mode != RADIO_MODE_FM || r.tx_on) {
+ 		return;
+ 	}
+-	int8_t g = uvf_rx_gain_db(knob_db, quiet_now);
+-	if (force || g != gain_sent) {
+-		gain_sent = g;
+-		count(hrc6000_set_rx_gain(&r.modem, g));
+-	}
+-}
+-
+-static bool speaker_take(void)
+-{
+-	bool locked = speaker_lock != NULL && xTaskGetSchedulerState() == taskSCHEDULER_RUNNING;
+-	if (locked) {
+-		xSemaphoreTake(speaker_lock, portMAX_DELAY);
+-	}
+-	return locked;
+-}
+-
+-static void speaker_give(bool locked)
+-{
+-	if (locked) {
+-		xSemaphoreGive(speaker_lock);
+-	}
+-}
+-
+-// Radio task, every poll: a change of the setting while the FM plays goes 1 dB a poll (25 ms), a step of no more than
+-// the knob's own; the reduction comes off at once when APRS receive starts reading the audio
+-static void quiet_service(void)
+-{
+-	bool locked = speaker_take();
+-	bool fm = audio_wanted && !pcm_wanted;
+-	uint8_t goal = quiet_goal(fm);
+-	if (quiet_now != goal) {
+-		if (!fm || aprs_reads_copy()) {
+-			quiet_now = goal;
+-		} else {
+-			quiet_now = (uint8_t)(quiet_now < goal ? quiet_now + 1u : quiet_now - 1u);
+-		}
+-		gain_write(false);
+-	}
+-	speaker_give(locked);
++	bool heard = audio_wanted && !amp_muted;
++#if CONFIG_APRS_RX
++	heard = heard && !audio_mux_aprs_rx_active();
++#endif
++	// cached by the driver: the bus is used only when the value changes
++	count(at1846s_write(&r.rf, 0, 0x44, uvf_fm_quiet_reg(heard ? fm_quiet_level : 0u)));
+ }
+ 
+ static void fm_quiet(uint8_t level)
+@@ -936,8 +880,6 @@ static void fm_quiet(uint8_t level)
+ 	fm_quiet_level = level > 3u ? 3u : level;
+ }
+ 
+-static bool amp_muted;	// the Spectrum voice filter is judging a signal
+-
+ static void speaker_apply(void)
+ {
+ 	bool locked = speaker_lock != NULL && xTaskGetSchedulerState() == taskSCHEDULER_RUNNING;
+@@ -953,16 +895,7 @@ static void speaker_apply(void)
+ #endif
+ 	// The FM feed-through also gates the FM audio on the I2S stream that APRS receive reads (hardware-dm1701.md
+ 	// 21.3.1), so it follows the core's request, not the knob: at volume zero only the amp is off
+-	if (fm && !fm_on) {
+-		quiet_now = quiet_goal(true);	// the reduction goes on while the feed-through is still off: no step is heard
+-		gain_write(false);
+-	}
+ 	count(hrc6000_fm_audio(&r.modem, fm));	// FM feed-through only for FM; PCM comes from the codec DAC
+-	if (!fm && fm_on && quiet_now != 0) {
+-		quiet_now = 0;			// the feed-through is off: the knob's own level again, for the PCM
+-		gain_write(false);
+-	}
+-	fm_on = fm;
+ 	if (on) {
+ 		if (pcm) {
+ 			pcm_codec_on();
+@@ -982,6 +915,7 @@ static void speaker_apply(void)
+ static void audio(bool on)
+ {
+ 	audio_wanted = on;
++	quiet_apply();	// before the amp opens
+ 	speaker_apply();
+ }
+ 
+@@ -991,6 +925,7 @@ static void audio_mute(bool muted)
+ 	if (amp_muted == muted)
+ 		return;
+ 	amp_muted = muted;
++	quiet_apply();
+ 	speaker_apply();
+ }
+ #endif
+@@ -1402,7 +1337,7 @@ static void dmr_tx_end(void)
+ 
+ static void status(radio_status_t *st)
+ {
+-	quiet_service();
++	quiet_apply();	// a retune or mode set-up rewrites 0x44
+ 	if (stm32_hrc_dmr_tx_active() || r.afsk) {
+ 		*st = r.last_status;	// keep I2C3 free for the per-burst switching / the AFSK tone switching
+ 		return;
+@@ -1434,11 +1369,7 @@ static void volume(uint8_t percent)
+ 	// At the bottom the amp is off (speaker_apply), so the gain stays at unity: the I2S copy of the FM audio that
+ 	// APRS receive reads is scaled by it too
+ 	int db = percent == 0 ? 0 : (int)percent * 62 / 100 - 31;
+-	bool locked = speaker_take();
+-	knob_db = (int8_t)db;
+-	knob_known = true;
+-	gain_write(true);	// the knob's level less any FM RX Quiet in force, written as the knob always was
+-	speaker_give(locked);
++	count(hrc6000_set_rx_gain(&r.modem, (int8_t)db));
+ 	if ((percent == 0) != volume_zero) {
+ 		volume_zero = percent == 0;
+ 		speaker_apply();
+diff --git a/boards/uv380_family/tests/radioToolsTest.c b/boards/uv380_family/tests/radioToolsTest.c
+index 83be614..39b6419 100644
+--- a/boards/uv380_family/tests/radioToolsTest.c
++++ b/boards/uv380_family/tests/radioToolsTest.c
+@@ -246,213 +246,50 @@ static void test_rx_owner(void)
+ #endif
+ 
+ 
+-// ── FM RX Quiet: a reduction of the HR_C6000 RX gain (4:0x37), only while the analog FM plays ──
+-static int gain_db_of(uint8_t reg)
+-{
+-	int m = reg & 0x1F;
+-	return (reg & 0x40) ? m : (m ? m - 32 : 0);
+-}
+-
+-static int quiet_gain_now(void)
+-{
+-	return gain_db_of(modem_regs[4][0x37]);
+-}
+-
+-static unsigned quiet_writes_of(unsigned reg)
+-{
+-	unsigned n = 0;
+-	for (unsigned i = 0; i < gain_log_n; i++)
+-		if ((gain_log[i] >> 8) == reg)
+-			n++;
+-	return n;
+-}
++// ── FM RX Quiet: the AT1846S AF gain, 0x44 ──
+ 
+-// The index of the first write of `reg` at or after `from` in the journal, or -1
+-static int quiet_find(unsigned reg, unsigned from)
++static uint16_t af_gain(void)
+ {
+-	for (unsigned i = from; i < gain_log_n; i++)
+-		if ((gain_log[i] >> 8) == reg)
+-			return (int)i;
+-	return -1;
++	uint16_t v = 0;
++	CHECK(at1846s_read(&r.rf, 0, 0x44, &v));
++	return v;
+ }
+ 
+-static void quiet_reset(void)
++static void test_fm_quiet(void)
+ {
+ 	setup();
+-	fm_quiet_level = 0;
+-	knob_db = 0;
+-	knob_known = false;
+-	quiet_now = 0;
+-	fm_on = false;
+-	gain_sent = INT16_MAX;
+-	audio_wanted = false;
+-	pcm_wanted = false;
+-	volume_zero = false;
+-	aprs_tap = false;
+-	gain_log_n = 0;
+-}
+-
+-static void test_fm_quiet_levels(void)
+-{
+-	// the reduction of each level: 12, 16 and 22 dB
+-	CHECK(uvf_fm_quiet_db(0) == 0 && uvf_fm_quiet_db(1) == 12 && uvf_fm_quiet_db(2) == 16 && uvf_fm_quiet_db(3) == 22);
+-	CHECK(uvf_fm_quiet_db(4) == 0 && uvf_fm_quiet_db(7) == 22);	// only the two low bits count
+-	// the register's range, whatever the knob and the reduction
+-	CHECK(uvf_rx_gain_db(0, 0) == 0 && uvf_rx_gain_db(31, 0) == 31 && uvf_rx_gain_db(-31, 0) == -31);
+-	CHECK(uvf_rx_gain_db(31, 12) == 19 && uvf_rx_gain_db(0, 12) == -12 && uvf_rx_gain_db(-18, 12) == -30);
+-	CHECK(uvf_rx_gain_db(-19, 12) == -31 && uvf_rx_gain_db(-31, 12) == -31 && uvf_rx_gain_db(-31, 255) == -31);
+-	CHECK(uvf_rx_gain_db(100, 0) == 31 && uvf_rx_gain_db(-100, 0) == -31);
+-	// the encoding the driver gives these (a check of the decoder used below)
+-	CHECK(gain_db_of(0x80) == 0 && gain_db_of(0x9A) == -6 && gain_db_of(0x81) == -31 && gain_db_of(0xD3) == 19);
+-}
+-
+-// Off: no write of the gain but the knob's own, whatever the speaker does
+-static void test_fm_quiet_off_is_silent(void)
+-{
+-	quiet_reset();
+-	uvf_radio.volume(50);				// 0 dB
+-	CHECK(modem_regs[4][0x37] == 0x80 && quiet_writes_of(0x37) == 1);
+-	uvf_radio.audio(true);
+-	uvf_radio.audio(false);
+-	uvf_speaker_pcm(true);
+-	uvf_speaker_pcm(false);
+-	uvf_radio.audio(true);
+-	for (unsigned i = 0; i < 20; i++)
+-		quiet_service();
+-	CHECK(quiet_writes_of(0x37) == 1 && quiet_gain_now() == 0, "Off writes no gain but the knob's (%u)", quiet_writes_of(0x37));
+-	CHECK(quiet_writes_of(0x36) >= 4, "and the feed-through still follows the speaker");
+-	// a knob move is written as it always was
+-	uvf_radio.volume(80);
+-	CHECK(quiet_gain_now() == 80 * 62 / 100 - 31 && quiet_writes_of(0x37) == 2);
+-}
+-
+-// On, order: the reduction before the feed-through comes on, the feed-through off before the reduction goes
+-static void test_fm_quiet_order(void)
+-{
+-	quiet_reset();
+-	uvf_radio.volume(50);
+-	uvf_radio.fm_quiet(2);				// Quiet 2: -16 dB
+-	CHECK(quiet_writes_of(0x37) == 1 && quiet_gain_now() == 0, "choosing a level only stores it");
+-	unsigned mark = gain_log_n;
+-	uvf_radio.audio(true);
+-	CHECK(modem_regs[4][0x36] == 0x02 && quiet_gain_now() == -16, "FM audio on: -16 dB (%d)", quiet_gain_now());
+-	int g = quiet_find(0x37, mark), f = quiet_find(0x36, mark);
+-	CHECK(g >= 0 && f >= 0 && g < f, "the gain goes first, then the feed-through (%d, %d)", g, f);
+-	mark = gain_log_n;
+-	uvf_radio.audio(false);
+-	CHECK(modem_regs[4][0x36] == 0x00 && quiet_gain_now() == 0, "FM audio off: the knob's own level (%d)", quiet_gain_now());
+-	f = quiet_find(0x36, mark);
+-	g = quiet_find(0x37, mark);
+-	CHECK(f >= 0 && g >= 0 && f < g, "the feed-through goes first, then the gain (%d, %d)", f, g);
+-	// a beep or any PCM while the FM plays: the knob's level for it, the reduction again after
+-	uvf_radio.audio(true);
+-	mark = gain_log_n;
+-	uvf_speaker_pcm(true);
+-	CHECK(modem_regs[4][0x36] == 0x00 && quiet_gain_now() == 0, "PCM: no FM, no reduction (%d)", quiet_gain_now());
+-	f = quiet_find(0x36, mark);
+-	g = quiet_find(0x37, mark);
+-	CHECK(f >= 0 && g >= 0 && f < g, "and in that order");
+-	mark = gain_log_n;
+-	uvf_speaker_pcm(false);
+-	CHECK(modem_regs[4][0x36] == 0x02 && quiet_gain_now() == -16, "PCM over: back to -16 dB (%d)", quiet_gain_now());
+-	g = quiet_find(0x37, mark);
+-	f = quiet_find(0x36, mark);
+-	CHECK(g >= 0 && f >= 0 && g < f, "the gain first again");
+-	// nothing asks for the FM (a digital mode, transmit): a level change writes nothing
+-	uvf_radio.audio(false);
+-	mark = gain_log_n;
+-	uvf_radio.fm_quiet(3);
+-	for (unsigned i = 0; i < 20; i++)
+-		quiet_service();
+-	CHECK(gain_log_n == mark && quiet_gain_now() == 0, "with no FM playing a new level changes nothing");
+-}
+-
+-// A change while the FM plays goes one dB at a time, both ways, with no write that repeats
+-static void test_fm_quiet_ramp(void)
+-{
+-	quiet_reset();
+-	uvf_radio.volume(50);
+-	uvf_radio.fm_quiet(1);
+-	uvf_radio.audio(true);
+-	CHECK(quiet_gain_now() == -12);
+-	uvf_radio.fm_quiet(3);
+-	int prev = quiet_gain_now();
+-	unsigned w0 = quiet_writes_of(0x37);
+-	for (int want = -13; want >= -22; want--) {
+-		quiet_service();
+-		CHECK(quiet_gain_now() == want && prev - quiet_gain_now() == 1, "down to %d dB, one dB a poll (%d)", want, quiet_gain_now());
+-		prev = quiet_gain_now();
+-	}
+-	quiet_service();
+-	quiet_service();
+-	CHECK(quiet_gain_now() == -22 && quiet_writes_of(0x37) == w0 + 10, "and it stays at -22 with no more writes");
+-	uvf_radio.fm_quiet(0);
+-	for (int want = -21; want <= 0; want++) {
+-		quiet_service();
+-		CHECK(quiet_gain_now() == want, "up to %d dB (%d)", want, quiet_gain_now());
++	r.mode = RADIO_MODE_FM;
++	r.tx_on = false;
++	uvf_radio.volume(1);
++	uint8_t knob = modem_regs[4][0x37];
++	static const uint16_t want[4] = { 0x06CC, 0x0688, 0x0644, 0x0611 };
++	for (uint8_t lv = 0; lv <= 3; lv++) {
++		uvf_radio.fm_quiet(lv);
++		uvf_radio.audio(true);
++		CHECK(af_gain() == want[lv]);
++		CHECK(modem_regs[4][0x37] == knob, "the knob is untouched");
++		uvf_radio.audio(false);
++		CHECK(af_gain() == 0x06CC);
+ 	}
+-	w0 = quiet_writes_of(0x37);
+-	quiet_service();
+-	CHECK(quiet_writes_of(0x37) == w0 && modem_regs[4][0x36] == 0x02, "Off reached: nothing more is written");
+-}
+-
+-// The ends of the range: no wrap, no step past -31 or +31
+-static void test_fm_quiet_bounds(void)
+-{
+-	quiet_reset();
+-	uvf_radio.fm_quiet(3);
+-	uvf_radio.volume(1);				// the knob at the bottom of its range: -31 dB
+-	CHECK(quiet_gain_now() == -31);
+ 	uvf_radio.audio(true);
+-	CHECK(quiet_gain_now() == -31 && modem_regs[4][0x37] == 0x81, "-31 dB less 22 stays -31 (0x%02x)", modem_regs[4][0x37]);
+-	for (unsigned i = 0; i < 20; i++)
+-		quiet_service();
+-	CHECK(quiet_gain_now() == -31);
+-	uvf_radio.volume(100);				// +31 dB less 22
+-	CHECK(quiet_gain_now() == 9 && modem_regs[4][0x37] == 0xC9, "+31 dB less 22 is +9 (0x%02x)", modem_regs[4][0x37]);
+-	uvf_radio.volume(0);				// the amp is off and the gain unity: 0 less 22
+-	CHECK(quiet_gain_now() == -22, "the knob at zero keeps the gain at unity less the reduction (%d)", quiet_gain_now());
+-	uvf_radio.audio(false);
+-	CHECK(quiet_gain_now() == 0, "and without FM audio it is unity");
+-}
+-
+-// APRS receive reads the audio copy the same gain scales: it is never reduced
+-static void test_fm_quiet_aprs(void)
+-{
+-	quiet_reset();
+-	uvf_radio.volume(50);
+-	uvf_radio.fm_quiet(2);
+-	// reading the copy when the audio opens: no reduction
+ 	aprs_tap = true;
+-	uvf_radio.audio(true);
+-	CHECK(modem_regs[4][0x36] == 0x02 && quiet_gain_now() == 0, "APRS reading: the audio opens at the knob's level (%d)", quiet_gain_now());
+-	for (unsigned i = 0; i < 20; i++)
+-		quiet_service();
+-	CHECK(quiet_gain_now() == 0, "and stays there");
+-	// APRS stops: the reduction comes in one dB at a time
++	quiet_apply();
++	CHECK(af_gain() == 0x06CC);
+ 	aprs_tap = false;
+-	for (int want = -1; want >= -16; want--) {
+-		quiet_service();
+-		CHECK(quiet_gain_now() == want, "APRS over: %d dB (%d)", want, quiet_gain_now());
+-	}
+-	// APRS starts again while the reduction is in force: it is off at once, in one poll
+-	aprs_tap = true;
+-	quiet_service();
+-	CHECK(quiet_gain_now() == 0, "APRS starting takes the reduction off at once (%d)", quiet_gain_now());
+-	// and a speaker change while it reads does not bring it back
++	quiet_apply();
++	CHECK(af_gain() == 0x0611);
++	CHECK(at1846s_write(&r.rf, 0, 0x44, 0x07EF));
++	r.mode = RADIO_MODE_DMR;
++	quiet_apply();
++	CHECK(af_gain() == 0x07EF, "DMR keeps its own gain");
++	r.mode = RADIO_MODE_FM;
+ 	uvf_radio.audio(false);
+-	uvf_radio.audio(true);
+-	CHECK(quiet_gain_now() == 0, "even after the audio closes and opens");
++	uvf_radio.fm_quiet(0);
+ }
+ 
+ int main(void)
+ {
+-	test_fm_quiet_levels();
+-	test_fm_quiet_off_is_silent();
+-	test_fm_quiet_order();
+-	test_fm_quiet_ramp();
+-	test_fm_quiet_bounds();
+-	test_fm_quiet_aprs();
++	test_fm_quiet();
+ 	test_morse_transport();
+ 	test_dmr_transport();
+ #if CONFIG_MONITOR_SCAN
+diff --git a/boards/uv380_family/uvf.h b/boards/uv380_family/uvf.h
+index fa6e167..7164be5 100644
+--- a/boards/uv380_family/uvf.h
++++ b/boards/uv380_family/uvf.h
+@@ -190,22 +190,12 @@ int8_t uvf_ref_trimmed(int8_t ref_offset, int32_t ppb);
+ #define DMA_RAM_OK(p)	configASSERT(((uintptr_t)(p) >> 24) == 0x20u)
+ 
+ 
+-// FM RX Quiet (radio-features.md): the HR_C6000 RX gain, hrc6000_set_rx_gain, is whole dB from -31 to +31
+-#define UVF_RX_GAIN_MIN_DB	(-31)
+-#define UVF_RX_GAIN_MAX_DB	31
+-
+-// The reduction of Quiet 1, 2 and 3 in dB: 12, 16 and 22 dB
+-static inline uint8_t uvf_fm_quiet_db(uint8_t level)
+-{
+-	static const uint8_t db[4] = { 0, 12, 16, 22 };
+-	return db[level & 3u];
+-}
+-
+-// The register's gain for the knob's level less a reduction, held to the register's range (never past -31 dB)
+-static inline int8_t uvf_rx_gain_db(int knob_db, unsigned reduction_db)
++// FM RX Quiet (radio-features.md): the AT1846S AF gain, 0x44, in analog FM. Bits 7-4 and 3-0 are the two receive
++// volume fields (larger is louder); bits 11-8 stay. Off is the FM mode table's own 0x06CC
++static inline uint16_t uvf_fm_quiet_reg(uint8_t level)
+ {
+-	int g = knob_db - (int)reduction_db;
+-	return (int8_t)(g < UVF_RX_GAIN_MIN_DB ? UVF_RX_GAIN_MIN_DB : g > UVF_RX_GAIN_MAX_DB ? UVF_RX_GAIN_MAX_DB : g);
++	static const uint16_t reg[4] = { 0x06CC, 0x0688, 0x0644, 0x0611 };
++	return reg[level & 3u];
+ }
+ 
+ #endif
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index 4ea3b5b..575e3af 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -781,7 +781,9 @@ replaces with a known byte that has only the part being written. The module hold
+ by `digital_rx_trim_set` and read once at the start of each block, so a block is always played with one consistent set of
+ the three settings, however the menu changes them.
+ 
+-**FM RX Quiet** (Settings > Sound, beside Digital RX Quiet; Off, Quiet 1, Quiet 2, Quiet 3) is the same reduction for the
++**FM RX Quiet** (AT1846S 0x44: Off 0x06CC, Quiet 1-3 0x0688, 0x0644, 0x0611; applies in the Spectrum too; replaces the HR_C6000 gain method described below)
++
++**Old method:** (Settings > Sound, beside Digital RX Quiet; Off, Quiet 1, Quiet 2, Quiet 3) is the same reduction for the
+ analog FM audio alone. It does not touch the digital modes, which have their own setting above, nor beeps and voice
+ prompts, nor transmit. The analog FM has no samples in the MCU, so the only control of its level is the HR_C6000 RX gain
+ (4:0x37, the volume knob's, [hardware-dm1701.md](hardware-dm1701.md) 11.2). The radio takes 12, 16 or 22 dB off the knob's
