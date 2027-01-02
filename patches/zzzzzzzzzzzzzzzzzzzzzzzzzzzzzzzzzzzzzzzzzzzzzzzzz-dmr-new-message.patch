@@ -1,0 +1,84 @@
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -505,6 +505,10 @@
+ 	} else {
+ 		ui_sb_target(name, sizeof name, &ui_target);
+ 	}
++	if (aprs && aprs_to[0] == '\0') {
++		ui_toast(TR(MSG_TOAST_NO_CALLSIGN, "Enter \"To callsign\" first"));
++		return;
++	}
+ 	if (aprs ? !ui_svc_aprs_send_message(aprs_to, text, aprs_message_flags) :
+ 	    !ui_svc_msg_send(ui_target.id, ui_target.group, text)) {
+ 		ui_toast(TR(MSG_TOAST_SEND_FAILED, "Couldn't send: try again"));
+@@ -792,9 +796,21 @@
+ #endif
+ }
+ 
++// "New DMR message": first row on a DMR channel, to where PTT goes now
++static bool dmr_new_available(void)
++{
++#if CONFIG_DMR_SMS
++	const radio_view_t *v = ui_view();
++	return (feats() & UI_FEAT_SMS) && v->ch.mode == RADIO_MODE_DMR && v->dmr.active && v->dmr.target_id != 0;
++#else
++	return false;
++#endif
++}
++
+ static uint16_t msgs_count(void)
+ {
+-	return ui_svc_msg_count() + ui_svc_aprs_msg_count() + (aprs_new_available() ? 1u : 0u);
++	return ui_svc_msg_count() + ui_svc_aprs_msg_count() + (aprs_new_available() ? 1u : 0u) +
++		(dmr_new_available() ? 1u : 0u);
+ }
+ 
+ // Both inboxes are newest first. Merge their small RAM lists by age for the shared Messages screen.
+@@ -828,6 +844,13 @@
+ 
+ static void msgs_item(uint16_t i, ui_item_t *it)
+ {
++	if (dmr_new_available()) {
++		if (i == 0) {
++			str_copy(it->label, sizeof it->label, TR(MSG_ROW_NEW_DMR, "New DMR message"));
++			return;
++		}
++		i--;
++	}
+ 	uint16_t dmr_count = ui_svc_msg_count();
+ 	uint16_t aprs_count = ui_svc_aprs_msg_count();
+ 	if (aprs_new_available() && i == dmr_count + aprs_count) {
+@@ -875,6 +898,21 @@
+ static void msgs_select(uint16_t i, bool hold)
+ {
+ 	(void)hold;
++	if (dmr_new_available()) {
++		if (i == 0) {
++			const radio_view_t *v = ui_view();
++			ui_target_t t;
++			memset(&t, 0, sizeof t);
++			t.id = v->dmr.target_id;
++			t.group = !v->dmr.target_private;
++			str_copy(t.name, sizeof t.name, v->dmr.target_name);
++			t.saved = t.name[0] != 0;
++			ui_target = t;
++			ui_push(SCR_COMPOSE, 0);
++			return;
++		}
++		i--;
++	}
+ 	if (aprs_new_available() && i == ui_svc_msg_count() + ui_svc_aprs_msg_count())
+ 		ui_aprs_compose("");
+ 	else {
+@@ -898,6 +936,11 @@
+ 
+ static void msgs_context(uint16_t i)
+ {
++	if (dmr_new_available()) {
++		if (i == 0)
++			return;
++		i--;
++	}
+ 	bool aprs;
+ 	uint16_t index;
+ 	if (!msg_row(i, &aprs, &index))
